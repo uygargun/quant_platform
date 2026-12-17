@@ -1,0 +1,15 @@
+; macOS Seatbelt profile for every Bash command the quant-reviewer subagent runs.
+; Applied by quant_reviewer_bash_guard.py via /usr/bin/sandbox-exec -D SCRATCH=<dir>.
+; Effect (kernel-enforced, inherited by all child processes):
+;   - no file writes anywhere except the SCRATCH directory and /dev pseudo-files
+;   - no outbound IP network connections
+;   - reads and process execution are allowed
+;   - nested sandbox-exec cannot loosen this (sandbox_apply is refused inside a sandbox)
+(version 1)
+(allow default)
+(deny file-write*)
+(allow file-write*
+  (subpath (param "SCRATCH"))
+  (literal "/dev/null") (literal "/dev/zero") (literal "/dev/tty") (literal "/dev/dtracehelper")
+  (regex #"^/dev/fd/[0-9]+$") (regex #"^/dev/ttys[0-9]+$"))
+(deny network-outbound (remote ip))
