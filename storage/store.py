@@ -27,6 +27,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sqlite3
 import sys
 import threading
@@ -559,16 +560,25 @@ class RunStore:
         return path
 
     def _find_artifact(self, run_id: str, name: str) -> Path | None:
-        """Find artifact file regardless of format extension."""
+        """Find artifact file regardless of format extension.
+
+        None for a run_id that is not save()'s format (see _is_run_id).
+        """
+        if not _is_run_id(run_id):
+            return None
         for ext in (".parquet", ".csv"):
-            p = self._artifact_dir / f"{run_id}_{name}{ext}"
-            if p.exists():
-                return p
+            p = _contained_path(self._artifact_dir, f"{run_id}_{name}{ext}")
+            if p is not None and os.path.exists(p):
+                return Path(p)
         return None
 
     def _artifact_path(self, run_id: str, name: str) -> Path:
         ext = ".parquet" if _HAS_PARQUET else ".csv"
-        return self._artifact_dir / f"{run_id}_{name}{ext}"
+        filename = f"{run_id}_{name}{ext}"
+        if not _is_run_id(run_id) or _contained_path(self._artifact_dir, filename) is None:
+            raise ValueError(f"invalid run_id {run_id!r}")
+        # Same path as before validation: its string is stored in the manifest.
+        return self._artifact_dir / filename
 
     # ------------------------------------------------------------------ #
     #  Delete                                                              #
@@ -578,8 +588,12 @@ class RunStore:
         """Delete a run and its artifacts.
 
         Returns True only if this call removed the row; a run deleted
-        concurrently by another writer returns False.
+        concurrently by another writer returns False. A run_id that is not
+        save()'s format returns False and touches neither the database nor
+        any file, even if a (tampered) row with that id exists.
         """
+        if not _is_run_id(run_id):
+            return False
         with self._write_txn() as conn:
             cur = conn.execute("DELETE FROM runs WHERE run_id = ?", (run_id,))
             if cur.rowcount == 0:
@@ -588,8 +602,10 @@ class RunStore:
         # Remove artifacts (check all possible extensions)
         for name in ("equity", "trades"):
             for ext in (".parquet", ".csv"):
-                path = self._artifact_dir / f"{run_id}_{name}{ext}"
-                path.unlink(missing_ok=True)
+                # The run's own directory entry, not a symlink's target.
+                path = _entry_path(self._artifact_dir, f"{run_id}_{name}{ext}")
+                if path is not None:
+                    Path(path).unlink(missing_ok=True)
         return True
 
     # ------------------------------------------------------------------ #
@@ -666,6 +682,53 @@ except ImportError:
         _HAS_PARQUET = True
     except ImportError:
         _HAS_PARQUET = False
+
+
+# RunStore.save() creates run_id = uuid4().hex[:16].
+_RUN_ID_RE = re.compile(r"[0-9a-f]{16}")
+
+
+def _is_run_id(run_id) -> bool:
+    """True only for save()'s run_id format: 16 lowercase hex characters."""
+    return isinstance(run_id, str) and _RUN_ID_RE.fullmatch(run_id) is not None
+
+
+def _contained_path(base_dir, filename: str) -> str | None:
+    """Join *filename* to *base_dir* and verify containment; None if outside.
+
+    Normalise + startswith is the pattern CodeQL recognises as a
+    path-injection sanitiser (normpath in ui/presets.py). realpath is used
+    so the result is the file the kernel opens: the same file save() wrote
+    through ``artifact_dir / filename`` even when artifact_dir has a ``..``
+    after a symlink, and a symlink inside base_dir that leads outside is
+    refused. The prefix ends with a separator, so a sibling such as
+    ``artifacts_evil`` is outside ``artifacts``; ``os.path.join(base, "")``
+    adds exactly one, also for a filesystem root. The base directory itself
+    is not a file inside it.
+    """
+    base = os.path.realpath(str(base_dir))
+    path = os.path.realpath(os.path.join(base, filename))
+    if path == base or not path.startswith(os.path.join(base, "")):
+        return None
+    return path
+
+
+def _entry_path(base_dir, filename: str) -> str | None:
+    """The directory entry *filename* directly inside realpath(base_dir), or
+    None; the entry itself is not resolved.
+
+    For delete(): unlink removes a symlink, never its target, so an artifact
+    that is a link (to another run's file, or outside base_dir) loses only
+    the link. The entry must be a direct child of the resolved base, so no
+    path component between base and the entry can be a symlink; normalise +
+    startswith as in _contained_path.
+    """
+    base = os.path.realpath(str(base_dir))
+    path = os.path.normpath(os.path.join(base, filename))
+    if (path == base or not path.startswith(os.path.join(base, ""))
+            or os.path.dirname(path) != base):
+        return None
+    return path
 
 
 def _write_artifact(df: pd.DataFrame, path: Path) -> None:

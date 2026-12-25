@@ -450,3 +450,72 @@ def test_montecarlo_schema_data_path_optional():
     from api.schemas import MonteCarloIn
     assert MonteCarloIn(strategy_name="sma_cross").data_path == ""
     assert "data_path" not in MonteCarloIn.model_json_schema().get("required", [])
+
+
+# ── DELETE /history/{run_id}: run_id validation (CodeQL path injection) ─
+
+class _HistoryResponse:
+    """Minimal response-like object: saved without artifacts."""
+    strategy, data_path, params = "t", "data/x.csv", {"a": 1}
+    metrics, summary, internals = {"sharpe": 1.0}, "s", None
+
+    def to_dict(self):
+        return {"strategy": self.strategy, "data_path": self.data_path,
+                "params": self.params, "metrics": self.metrics}
+
+
+@pytest.fixture
+def history_store(tmp_path, monkeypatch):
+    """A temporary RunStore behind the /history endpoints."""
+    import api.app as api_app
+    from storage.store import RunStore
+    store = RunStore(db_path=str(tmp_path / "runs.db"),
+                     artifact_dir=str(tmp_path / "artifacts"))
+    monkeypatch.setattr(api_app, "get_store", lambda: store)
+    yield store
+    store.close()
+
+
+def test_delete_history_valid_id_is_deleted(client, history_store):
+    """Regression guard (also passes on the pre-fix code): API semantics for
+    a valid id are unchanged, 200 {"deleted": id}."""
+    rid = history_store.save(_HistoryResponse())
+    r = client.delete(f"/history/{rid}")
+    assert r.status_code == 200
+    assert r.json() == {"deleted": rid}
+    assert history_store.get(rid) is None
+
+
+@pytest.mark.parametrize("bad", ["ABCDEF0123456789", "0" * 15, "0" * 17,
+                                 "zzzzzzzzzzzzzzzz", "..evil", "nonexistent"])
+def test_delete_history_invalid_id_is_404(client, history_store, bad):
+    """Regression guard (also passes on the pre-fix code, where no row has
+    these ids): an invalid id keeps the 404 "Run X not found" response and
+    leaves other runs alone. The tampered-row test below discriminates."""
+    keep = history_store.save(_HistoryResponse())
+    r = client.delete(f"/history/{bad}")
+    assert r.status_code == 404
+    assert r.json()["detail"] == f"Run {bad} not found"
+    assert history_store.get(keep) is not None
+
+
+def test_delete_history_tampered_row_is_404(client, history_store, tmp_path):
+    """A stored row whose run_id is not save()'s format (uppercase hex here,
+    as in a tampered database) is not deleted through the API: 404, the row
+    and its artifact file stay."""
+    import sqlite3
+
+    rid = history_store.save(_HistoryResponse())
+    bad = "0123456789ABCDEF"
+    con = sqlite3.connect(str(tmp_path / "runs.db"))
+    con.execute("UPDATE runs SET run_id = ? WHERE run_id = ?", (bad, rid))
+    con.commit()
+    con.close()
+    art = tmp_path / "artifacts" / f"{bad}_equity.csv"
+    art.write_text("sentinel")
+    r = client.delete(f"/history/{bad}")
+    assert r.status_code == 404
+    assert art.read_text() == "sentinel"
+    con = sqlite3.connect(str(tmp_path / "runs.db"))
+    assert con.execute("SELECT COUNT(*) FROM runs WHERE run_id = ?", (bad,)).fetchone()[0] == 1
+    con.close()
