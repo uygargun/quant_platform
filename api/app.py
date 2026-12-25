@@ -82,6 +82,37 @@ async def _log_data_roots() -> None:
         "API data roots: %s", [str(p) for p in platform_settings.api_data_roots])
 
 
+def _data_root_path(real: str) -> str | None:
+    """*real* (a realpath) if it is inside an allowed data root, the root's
+    own realpath if it is the root, else None.
+
+    Normalise + startswith is the pattern CodeQL recognises as a
+    path-injection sanitiser; storage/store.py (_contained_path) uses the
+    same realpath + prefix form. The prefix ends with a separator, so a
+    sibling such as ``data_evil`` is outside ``data``;
+    ``os.path.join(r, "")`` adds exactly one, also for a filesystem root.
+    On POSIX realpath output this equals the former
+    ``commonpath([real, r]) == r`` test. Windows was not run; with ntpath
+    emulated on macOS, both compare letter case exactly (ntpath.commonpath
+    matches case-insensitively but returns real's spelling, which ``== r``
+    then compared exactly). _check_data_path passes realpath output, so a
+    path written with forward slashes arrives with backslashes and both
+    versions treat it alike. The one difference found: for a root given as
+    the bare string ``\\\\srv\\share``, commonpath raised and files under it
+    were refused, while this helper accepts them. A configured Path root is
+    spelled ``\\\\srv\\share\\`` there, and then both accept.
+    """
+    from config.platform import platform_settings
+
+    for root in platform_settings.api_data_roots:
+        r = os.path.realpath(root)
+        if real == r:
+            return r
+        if real.startswith(os.path.join(r, "")):
+            return real
+    return None
+
+
 def _check_data_path(data_path: str | None, dataset_ref) -> None:
     """A-30: validate a request's data source before anything is opened.
 
@@ -95,9 +126,10 @@ def _check_data_path(data_path: str | None, dataset_ref) -> None:
       left to the data service (404). Roots, like every platform path, are
       anchored to the working directory at import: start the API from the
       repo, or set QD_API_DATA_ROOTS (a JSON list) explicitly.
-    """
-    from config.platform import platform_settings
 
+    The file is checked here and opened later by the data service, so a
+    link swapped in between is not caught (check-then-use; not addressed).
+    """
     if not data_path:
         if dataset_ref is None:
             raise HTTPException(status_code=422, detail="data_path or dataset_ref is required")
@@ -106,17 +138,8 @@ def _check_data_path(data_path: str | None, dataset_ref) -> None:
         return
     if "\x00" in data_path:
         raise HTTPException(status_code=422, detail="data_path contains a NUL byte")
-    real = os.path.realpath(data_path)
-    inside = False
-    for root in platform_settings.api_data_roots:
-        r = os.path.realpath(root)
-        try:
-            inside = os.path.commonpath([real, r]) == r
-        except ValueError:        # different drives (Windows)
-            inside = False
-        if inside:
-            break
-    if not inside:
+    real = _data_root_path(os.path.realpath(data_path))
+    if real is None:
         raise HTTPException(status_code=403,
                             detail="data_path is outside the allowed data roots")
     if os.path.splitext(real)[1].lower() not in _DATA_SUFFIXES:

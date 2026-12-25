@@ -409,18 +409,20 @@ def test_configured_root_and_lake_uris_are_allowed(client, tmp_path, monkeypatch
     assert r.status_code != 403   # lake URIs are resolved inside the lake
 
 
-@pytest.mark.parametrize("path,status", [
-    ("data", 422), ("data/", 422),                 # a directory inside the root
-    ("data/x\x00.csv", 422),                       # embedded NUL
-    ("data/catalog.db", 422),                      # not a data file type
+@pytest.mark.parametrize("path,status,detail", [
+    ("data", 422, "data_path must be one of"),     # the root itself (a directory)
+    ("data/", 422, "data_path must be one of"),
+    ("data/x\x00.csv", 422, "NUL byte"),           # embedded NUL
+    ("data/catalog.db", 422, "data_path must be one of"),   # not a data file type
 ])
-def test_bad_paths_inside_the_root_are_422(client, path, status):
+def test_bad_paths_inside_the_root_are_422(client, path, status, detail):
     r = client.post("/backtest", json={"strategy_name": "sma_cross", "data_path": path})
     assert r.status_code == status, (path, r.status_code, r.text[:120])
+    assert detail in r.json()["detail"]
 
 
 def test_filesystem_root_as_data_root(client, monkeypatch):
-    """commonpath containment: a root of "/" contains every absolute path
+    """Containment: a root of "/" contains every absolute path
     (old prefix check built "//" and matched nothing)."""
     import os
     from pathlib import Path
@@ -432,6 +434,227 @@ def test_filesystem_root_as_data_root(client, monkeypatch):
                                        "data_path": os.path.abspath(sample),
                                        "params": {"fast": 3, "slow": 5}})
     assert r.status_code == 200
+
+
+# ── Part B1: _data_root_path containment (CodeQL path injection, api/app.py) ─
+
+def _write_csv(p):
+    c = 100 * 1.01 ** np.arange(60)
+    pd.DataFrame({"Date": pd.date_range("2024-01-01", periods=60), "Open": c, "High": c,
+                  "Low": c, "Close": c, "Volume": 1.0}).to_csv(p, index=False)
+    return p
+
+
+def _data_tree(tmp_path):
+    """T/data (the root) with a.csv, sub/; siblings T/data_evil, T/other,
+    T/real/deep; links data/out.csv -> other/o.csv, data/outdir -> other,
+    data/in.csv -> data/a.csv, datalink -> data, lnk -> real/deep."""
+    t = tmp_path.resolve()
+    for d in ("data/sub", "data_evil", "other", "real/deep"):
+        (t / d).mkdir(parents=True)
+    for f in ("data/a.csv", "data_evil/x.csv", "other/o.csv", "real/r.csv"):
+        _write_csv(t / f)
+    (t / "data" / "out.csv").symlink_to(t / "other" / "o.csv")
+    (t / "data" / "outdir").symlink_to(t / "other")
+    (t / "data" / "in.csv").symlink_to(t / "data" / "a.csv")
+    (t / "datalink").symlink_to(t / "data")
+    (t / "lnk").symlink_to(t / "real" / "deep")
+    return t
+
+
+def _commonpath_reference(real, roots):
+    """The pre-B1 containment test of _check_data_path, verbatim."""
+    inside = False
+    for root in roots:
+        r = os.path.realpath(root)
+        try:
+            inside = os.path.commonpath([real, r]) == r
+        except ValueError:        # different drives (Windows)
+            inside = False
+        if inside:
+            break
+    return inside
+
+
+def _use_roots(monkeypatch, roots):
+    from pathlib import Path
+
+    from config.platform import platform_settings
+    monkeypatch.setattr(platform_settings, "api_data_roots", [Path(r) for r in roots])
+
+
+def test_data_root_path_helper(tmp_path, monkeypatch):
+    """_data_root_path(real) returns *real* when it is inside an allowed
+    root, the root's own realpath when it is the root, and None otherwise.
+    Containment is by whole path component (data_evil is outside data) and
+    is decided on the realpath, so links are followed. Letter case is
+    compared exactly: T/DATA is not T/data (on a case-sensitive filesystem
+    it can be a different directory)."""
+    from api.app import _data_root_path
+
+    t = _data_tree(tmp_path)
+    rp = os.path.realpath
+    # Path() (used by _use_roots, as in the configuration) drops the
+    # trailing separator, so both settings reach the helper as the same root.
+    for roots in ([t / "data"], [str(t / "data") + os.sep]):
+        _use_roots(monkeypatch, roots)
+        # Plain unresolved strings pin the lexical, case-sensitive comparison
+        # without depending on how the filesystem treats case.
+        for other_case in (str(t) + "/DATA/a.csv", str(t) + "/Data", str(t) + "/DATA"):
+            assert _data_root_path(other_case) is None, other_case
+        assert _data_root_path(rp(t / "data" / "a.csv")) == str(t / "data" / "a.csv")
+        assert _data_root_path(rp(t / "data")) == str(t / "data")
+        assert _data_root_path(rp(str(t / "data") + os.sep)) == str(t / "data")
+        for out in (t / "data_evil" / "x.csv", t / "data" / ".." / "data_evil" / "x.csv",
+                    "/etc/hosts", t / "data" / "out.csv", t / "data" / "outdir" / "o.csv",
+                    t / "data_evil", t):
+            assert _data_root_path(rp(out)) is None, out
+    _use_roots(monkeypatch, ["/"])
+    assert _data_root_path("/x") == "/x"
+    assert _data_root_path("/") == "/"
+    _use_roots(monkeypatch, [])
+    assert _data_root_path(rp(t / "data" / "a.csv")) is None
+
+
+def test_containment_matches_commonpath_reference(tmp_path, monkeypatch):
+    """Differential guard: on realpath output (absolute, normalised, no
+    trailing separator except "/"), commonpath([real, r]) == r holds exactly
+    when real == r or real starts with r + separator. _data_root_path must
+    accept (and return *real* unchanged) exactly where the pre-B1 commonpath
+    test did, over 9 root settings x 22 paths on a real tree with links,
+    then 7 nested and relative root settings x 28 paths. Only that second
+    part changes the working directory to the tree, so its relative roots
+    and paths do not depend on where the suite runs; the first 198 cases
+    resolve relative paths against the suite's working directory.
+
+    POSIX only; Windows was not run. With ntpath emulated on macOS, both
+    versions compare letter case exactly, and on realpath output (what
+    _check_data_path passes) forward slashes are already backslashes, so
+    both agree. The one difference found needs a bare UNC root string,
+    \\\\srv\\share: the old test refused files under it, the new one
+    accepts them; as a Path the root ends in a backslash, and both accept."""
+    from api.app import _data_root_path
+
+    t = _data_tree(tmp_path)
+    j = lambda *p: os.path.join(str(t), *p)             # noqa: E731
+    # Path() in _use_roots drops the trailing separator of j("data") + os.sep.
+    root_sets = [[j("data")], [j("data") + os.sep], [j("datalink")], ["/"],
+                 [j("other"), j("data")], [j("lnk", "..")], [],
+                 [j("data", "..", "data")], [j("missing")]]
+    paths = [j("data/a.csv"), j("data_evil/x.csv"), j("data"), j("data") + os.sep,
+             j("data/../data_evil/x.csv"), j("data/sub/../a.csv"),
+             j("data/sub/../../other/o.csv"), j("data/out.csv"), j("data/outdir/o.csv"),
+             j("data/in.csv"), j("datalink/a.csv"), j("other/o.csv"), "/etc/hosts", "/",
+             j("real/r.csv"), j("lnk/../r.csv"), j("data/nonexistent.csv"), j("data_evil"),
+             j("dat"), "data/a.csv", "../x.csv", j("missing/z.csv")]
+    n = 0
+    for roots in root_sets:
+        _use_roots(monkeypatch, roots)
+        for p in paths:
+            real = os.path.realpath(p)
+            got = _data_root_path(real)
+            expected = real if _commonpath_reference(real, roots) else None
+            assert got == expected, (roots, p, got, expected)
+            n += 1
+    assert n == 198
+
+    # Nested and relative roots; only this part runs with the tree as cwd.
+    monkeypatch.chdir(t)
+    rel_root_sets = [[j("data"), j("data", "sub")], [j("data", "sub"), j("data")],
+                     ["data"], ["./data"], ["data/sub", "data"], ["other/../data"],
+                     ["datalink", "other"]]
+    rel_paths = paths + ["data/a.csv", "./data/a.csv", "data/sub/../a.csv", "data/sub/s.csv",
+                         "data_evil/x.csv", "datalink/a.csv"]
+    m = 0
+    for roots in rel_root_sets:
+        _use_roots(monkeypatch, roots)
+        for p in rel_paths:
+            real = os.path.realpath(p)
+            got = _data_root_path(real)
+            expected = real if _commonpath_reference(real, roots) else None
+            assert got == expected, (roots, p, got, expected)
+            m += 1
+    assert m == 7 * 28
+    # Last setting: datalink (-> data) and other; data/a.csv is inside via the link.
+    assert _data_root_path(os.path.realpath("data/a.csv")) == j("data", "a.csv")
+    _use_roots(monkeypatch, ["data"])
+    assert _data_root_path(os.path.realpath("data/a.csv")) == j("data", "a.csv")
+    assert _data_root_path(os.path.realpath("data_evil/x.csv")) is None
+
+
+def test_sibling_prefix_directory_is_refused(client, tmp_path, monkeypatch):
+    """Regression guard (also holds on the pre-B1 code): a valid CSV in
+    T/data_evil is outside root T/data. The second setting is written with
+    a trailing separator, but Path() in _use_roots (as in the configuration)
+    normalises it away, so it reaches the helper as the same root."""
+    t = _data_tree(tmp_path)
+    for root in (t / "data", str(t / "data") + os.sep):
+        _use_roots(monkeypatch, [root])
+        for p in (t / "data_evil" / "x.csv", t / "data" / ".." / "data_evil" / "x.csv"):
+            r = client.post("/backtest", json={"strategy_name": "sma_cross",
+                                               "data_path": str(p)})
+            assert r.status_code == 403, (root, p, r.status_code)
+            assert r.json()["detail"] == "data_path is outside the allowed data roots"
+
+
+def test_symlinked_directory_out_of_the_root_is_refused(client, tmp_path, monkeypatch):
+    """Regression guard: root/outdir is a link to a directory outside the
+    root, so root/outdir/o.csv resolves outside: 403."""
+    t = _data_tree(tmp_path)
+    _use_roots(monkeypatch, [t / "data"])
+    r = client.post("/backtest", json={"strategy_name": "sma_cross",
+                                       "data_path": str(t / "data" / "outdir" / "o.csv")})
+    assert r.status_code == 403
+
+
+def test_symlink_within_the_root_and_symlinked_root_are_allowed(client, tmp_path, monkeypatch):
+    """Regression guard: links are followed, not banned. A link inside the
+    root to a CSV inside it is allowed, and a root that is itself a link
+    accepts the file through the link or through the real directory."""
+    t = _data_tree(tmp_path)
+    body = {"strategy_name": "sma_cross", "params": {"fast": 3, "slow": 5}}
+    _use_roots(monkeypatch, [t / "data"])
+    r = client.post("/backtest", json={**body, "data_path": str(t / "data" / "in.csv")})
+    assert r.status_code == 200, r.text[:200]
+    _use_roots(monkeypatch, [t / "datalink"])
+    for p in (t / "datalink" / "a.csv", t / "data" / "a.csv"):
+        r = client.post("/backtest", json={**body, "data_path": str(p)})
+        assert r.status_code == 200, (p, r.text[:200])
+
+
+def test_dotdot_inside_and_out_of_the_root(client, tmp_path, monkeypatch):
+    """Regression guard: ".." is resolved before the containment test."""
+    t = _data_tree(tmp_path)
+    _use_roots(monkeypatch, [t / "data"])
+    body = {"strategy_name": "sma_cross", "params": {"fast": 3, "slow": 5}}
+    r = client.post("/backtest", json={**body, "data_path": str(t / "data/sub/../a.csv")})
+    assert r.status_code == 200, r.text[:200]
+    for p in ("data/sub/../../other/o.csv", "data/../data_evil/x.csv"):
+        r = client.post("/backtest", json={**body, "data_path": str(t / p)})
+        assert r.status_code == 403, (p, r.status_code)
+
+
+def test_filesystem_root_data_root_edges(client, monkeypatch):
+    """Regression guard: with root "/", "/" itself is the root (a directory,
+    not a data file type) and /etc/hosts is inside it: both 422 on the file
+    type, not 403."""
+    _use_roots(monkeypatch, ["/"])
+    for p in ("/", "/etc/hosts"):
+        r = client.post("/backtest", json={"strategy_name": "sma_cross", "data_path": p})
+        assert r.status_code == 422, (p, r.status_code)
+        assert "data_path must be one of" in r.json()["detail"]
+
+
+def test_multiple_data_roots(client, tmp_path, monkeypatch):
+    """Regression guard: a file in the second configured root is allowed;
+    a file in neither root is refused."""
+    t = _data_tree(tmp_path)
+    _use_roots(monkeypatch, [t / "other", t / "data"])
+    body = {"strategy_name": "sma_cross", "params": {"fast": 3, "slow": 5}}
+    r = client.post("/backtest", json={**body, "data_path": str(t / "data" / "a.csv")})
+    assert r.status_code == 200, r.text[:200]
+    r = client.post("/backtest", json={**body, "data_path": str(t / "data_evil" / "x.csv")})
+    assert r.status_code == 403
 
 
 def test_montecarlo_accepts_a_dataset_ref_only_body(client):
