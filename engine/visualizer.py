@@ -20,6 +20,8 @@ import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
+from engine.notices import C07_BADGE_MARKER
+
 _ASSET_PALETTE = [
     "#00b4d8", "#ff6b6b", "#ffd93d", "#6bcb77", "#4d96ff",
     "#ff922b", "#cc5de8", "#20c997", "#fa5252", "#748ffc",
@@ -642,7 +644,7 @@ class BacktestVisualizer:
                 f"padding:4px 12px;border-radius:4px;font-size:14px'>"
                 f"{dec.decision}</b><br>"
                 f"<span style='font-size:11px;color:#aaa'>"
-                f"Confidence: {dec.confidence:.0%}</span>"
+                f"Confidence: {dec.confidence:.0%} | {C07_BADGE_MARKER}</span>"
             ),
             xref="paper", yref="paper",
             x=1.0, y=1.17,
@@ -666,40 +668,3 @@ class BacktestVisualizer:
         except ValueError:
             return "#e0e0e0"
 
-    # ------------------------------------------------------------------ #
-    #  Trade table data (for Dash)                                       #
-    # ------------------------------------------------------------------ #
-
-    def get_trade_table_data(self) -> list:
-        """Return trades as a list of dicts for Dash DataTable."""
-        trades = self.result.trades
-        if trades.empty:
-            return []
-
-        rows = []
-        for _, t in trades.iterrows():
-            entry = pd.to_datetime(t["entry_time"])
-            exit_ = pd.to_datetime(t["exit_time"])
-            dur = (exit_ - entry).total_seconds() / 86400
-            ret_pct = 0.0
-            notional = t["avg_entry"] * t["shares"]
-            if notional > 0:
-                ret_pct = t["pnl"] / notional * 100
-
-            row = {
-                "entry_time": str(entry.date()),
-                "exit_time": str(exit_.date()),
-                "side": t["side"],
-                "shares": round(t["shares"], 4),
-                "avg_entry": round(t["avg_entry"], 2),
-                "exit_price": round(t["exit_price"], 2),
-                "gross_pnl": round(t["gross_pnl"], 2),
-                "cost": round(t["cost"], 2),
-                "pnl": round(t["pnl"], 2),
-                "return_pct": round(ret_pct, 2),
-                "duration_days": round(dur, 1),
-            }
-            if "asset" in trades.columns:
-                row["asset"] = t["asset"]
-            rows.append(row)
-        return rows

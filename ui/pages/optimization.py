@@ -8,7 +8,7 @@ import streamlit as st
 
 from strategy import IndicatorComboStrategy
 from ui import charts, components
-from ui.state import add_history, get_state
+from ui.state import add_history, get_state, slim_output
 
 
 def render_opt_results(
@@ -64,21 +64,20 @@ def render_opt_results(
                 top_df[c] = top_df[c].round(4)
             st.dataframe(top_df, use_container_width=True, hide_index=True)
 
-    # Download report
-    from services.report_export import ReportExporter
-    html = ReportExporter().generate_html(
-        title=f"Optimization Report — Best: {out['best_params']}",
-        equity_curve=best_result.equity_curve,
-        metrics=best_result.metrics,
-        trades=best_result.trades if len(best_result.trades) > 0 else None,
-        regimes=best_result.regimes,
-        benchmark=best_result.benchmark_equity,
-    )
-    st.download_button(
-        "Download Report", html,
-        "optimization_report.html", "text/html",
-        key=f"{key_prefix}_download",
-    )
+    # Download report (generated on demand, not per rerun)
+    def _report() -> str:
+        from services.report_export import ReportExporter
+        return ReportExporter().generate_html(
+            title=f"Optimization Report — Best: {out['best_params']}",
+            equity_curve=best_result.equity_curve,
+            metrics=best_result.metrics,
+            trades=best_result.trades if len(best_result.trades) > 0 else None,
+            regimes=best_result.regimes,
+            benchmark=best_result.benchmark_equity,
+        )
+
+    components.report_download(_report, "optimization_report.html",
+                               key=f"{key_prefix}_report")
 
     param_names = list(param_grid.keys())
     if len(param_names) == 2:
@@ -292,7 +291,9 @@ def render(tab, ctx: dict) -> None:
                       f"target={opt_target} · {os.path.basename(ctx['data_path'])}",
                 metrics=best_metrics,
                 equity_curve=best_eq,
-                full_output=out,
+                full_output=slim_output(
+                    out, {"opt_result": out["_internals"]["opt_result"]},
+                ),
                 opt_target=opt_target,
                 opt_top=opt_top,
                 opt_param_grid=full_grid,

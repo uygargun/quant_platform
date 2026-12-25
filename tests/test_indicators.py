@@ -400,6 +400,7 @@ class TestPool(unittest.TestCase):
             "rsi", "bollinger_bands",
             "roc",
             "atr", "rolling_std",
+            "alpha_trend", "firsatci", "rott", "risotto",
         }
         self.assertEqual(names, expected)
 
@@ -409,7 +410,7 @@ class TestPool(unittest.TestCase):
         self.assertEqual(names_module, names_build)
 
     def test_pool_length(self):
-        self.assertEqual(len(indicator_pool), 8)
+        self.assertEqual(len(indicator_pool), 12)
 
 
 # ---------------------------------------------------------------------------

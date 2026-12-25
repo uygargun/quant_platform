@@ -10,7 +10,8 @@ from types import MappingProxyType
 
 import streamlit as st
 
-from indicators import Indicator, indicator_pool
+from indicators import Indicator, eligible_pool, indicator_pool
+from models.data_requirements import DataField
 from services import STRATEGIES
 from strategy import IndicatorComboStrategy
 
@@ -31,11 +32,10 @@ def _find_data_files() -> list:
 
 
 def _list_lake_inventory():
-    """Return data lake inventory, or empty DataFrame if no data."""
+    """Return data lake inventory (cached), or None if no data."""
     try:
-
-        from data.query.loader import list_available
-        inv = list_available()
+        from ui.data_cache import lake_inventory
+        inv = lake_inventory()
         return inv if not inv.is_empty() else None
     except Exception:
         return None
@@ -49,6 +49,25 @@ def render() -> dict:
         commission, slippage, selected_indicators.
     """
     import polars as pl
+
+    # Saved preferences — loaded once per session, used as widget defaults.
+    from ui.preferences import load_preferences
+    if "_prefs" not in st.session_state:
+        st.session_state["_prefs"] = load_preferences()
+    prefs = st.session_state["_prefs"]
+
+    def _pref_index(options: list, key: str, fallback: int = 0) -> int:
+        """Index of the saved preference in *options*, or *fallback*."""
+        try:
+            return options.index(prefs[key])
+        except (KeyError, ValueError):
+            return fallback
+
+    def _pref_float(key: str, default: float) -> float:
+        try:
+            return float(prefs[key])
+        except (KeyError, TypeError, ValueError):
+            return default
 
     st.sidebar.markdown("""
     <div style="padding:8px 0 4px;">
@@ -120,6 +139,16 @@ def render() -> dict:
             label_visibility="collapsed",
         )
 
+    # A-new-1: volume-dependent components are offered only with traded volume.
+    from ui.data_cache import data_capabilities
+    caps = data_capabilities(data_path) if data_path else None
+    no_volume_reason = (caps.missing.get(DataField.TRADED_VOLUME)
+                        if caps is not None and not caps.has(DataField.TRADED_VOLUME)
+                        else None)
+    if no_volume_reason:
+        st.sidebar.caption(f"No traded volume: {no_volume_reason}. "
+                           "Volume-dependent indicators and features are unavailable.")
+
     # ── Strategy ─────────────────────────────────────────────────────
     st.sidebar.markdown('<div class="section-header">Strategy</div>',
                         unsafe_allow_html=True)
@@ -127,8 +156,11 @@ def render() -> dict:
     _STRATEGY_CHOICES = list(STRATEGIES.keys())
     if "indicator_combo" not in _STRATEGY_CHOICES:
         _STRATEGY_CHOICES.append("indicator_combo")
-    strategy_name = st.sidebar.selectbox("Strategy", _STRATEGY_CHOICES,
-                                         label_visibility="collapsed")
+    strategy_name = st.sidebar.selectbox(
+        "Strategy", _STRATEGY_CHOICES,
+        index=_pref_index(_STRATEGY_CHOICES, "strategy_name"),
+        label_visibility="collapsed",
+    )
 
     params: dict = {}
     selected_indicators: list[Indicator] = []
@@ -136,7 +168,7 @@ def render() -> dict:
     strategy_overrides: dict = {}
 
     if strategy_name == "indicator_combo":
-        selected_indicators, params, strategy_overrides = _render_indicator_combo()
+        selected_indicators, params, strategy_overrides = _render_indicator_combo(caps)
     else:
         params = _render_standard_params(strategy_name)
 
@@ -154,21 +186,39 @@ def render() -> dict:
     # ── Execution ────────────────────────────────────────────────────
     st.sidebar.markdown('<div class="section-header">Execution</div>',
                         unsafe_allow_html=True)
-    capital = st.sidebar.number_input("Capital ($)", value=10_000,
+    capital = st.sidebar.number_input("Capital ($)",
+                                      value=int(_pref_float("capital", 10_000)),
                                       min_value=100, step=1000)
-    commission = st.sidebar.number_input("Commission (%)", value=0.05,
+    # A-24: which inputs a cost model uses (the model selector is below).
+    # Resolve it the way the selector will: only from the options offered
+    # (sqrt_impact is not offered without traded volume), else Flat.
+    _cm_offered = ["flat", "spread", "vol_slippage", "zero"] + (
+        [] if no_volume_reason else ["sqrt_impact"])
+    _cm_now = st.session_state.get("sb_cost_model", prefs.get("cost_model_type", "flat"))
+    if _cm_now not in _cm_offered:
+        _cm_now = "flat"
+    commission = st.sidebar.number_input("Commission (%)",
+                                         value=_pref_float("commission", 0.05),
                                          min_value=0.0, step=0.01,
-                                         format="%.4f")
-    slippage = st.sidebar.number_input("Slippage (%)", value=0.02,
+                                         format="%.4f",
+                                         disabled=_cm_now == "zero",
+                                         help="Not charged by the Zero Cost model.")
+    slippage = st.sidebar.number_input("Slippage (%)",
+                                        value=_pref_float("slippage", 0.02),
                                         min_value=0.0, step=0.01,
-                                        format="%.4f")
+                                        format="%.4f",
+                                        disabled=_cm_now != "flat",
+                                        help="Charged by the Flat model only; spread, "
+                                             "vol slippage and impact replace it.")
 
     # ── Risk Management ─────────────────────────────────────────────
     st.sidebar.markdown('<div class="section-header">Risk Management</div>',
                         unsafe_allow_html=True)
+    _POSITION_MODES = ["pyramiding", "one_position_only"]
     position_mode = st.sidebar.selectbox(
         "Position Mode",
-        options=["pyramiding", "one_position_only"],
+        options=_POSITION_MODES,
+        index=_pref_index(_POSITION_MODES, "position_mode"),
         format_func=lambda x: {"pyramiding": "Pyramiding (default)",
                                 "one_position_only": "One Position Only"}[x],
     )
@@ -192,6 +242,13 @@ def render() -> dict:
     _COST_MODEL_OPTIONS = [
         "flat", "spread", "vol_slippage", "sqrt_impact", "zero",
     ]
+    if no_volume_reason:  # per-bar ADV needs traded volume (A-new-1)
+        # Deliberate UI restriction: a fixed ADV would not need volume, but
+        # the model is not offered on data without traded volume.
+        _COST_MODEL_OPTIONS.remove("sqrt_impact")
+        if prefs.get("cost_model_type") == "sqrt_impact":
+            st.sidebar.warning("Saved cost model 'Sqrt Market Impact' needs traded "
+                               "volume; choose another cost model.")
     _COST_MODEL_LABELS = {
         "flat": "Flat (bps)",
         "spread": "Half-Spread (bps)",
@@ -202,8 +259,10 @@ def render() -> dict:
     cost_model_type = st.sidebar.selectbox(
         "Cost Model",
         _COST_MODEL_OPTIONS,
+        index=_pref_index(_COST_MODEL_OPTIONS, "cost_model_type"),
         format_func=lambda x: _COST_MODEL_LABELS[x],
         label_visibility="collapsed",
+        key="sb_cost_model",
     )
 
     cost_model_params: dict = {}
@@ -213,17 +272,11 @@ def render() -> dict:
             format="%.1f",
         )
     elif cost_model_type == "vol_slippage":
-        vs_c1, vs_c2 = st.sidebar.columns(2)
-        with vs_c1:
-            cost_model_params["base_slippage_bps"] = st.number_input(
-                "Base Slip (bps)", value=5.0, min_value=0.0, step=1.0,
-                format="%.1f", key="vs_base",
-            )
-        with vs_c2:
-            cost_model_params["commission_bps"] = st.number_input(
-                "Comm (bps)", value=5.0, min_value=0.0, step=1.0,
-                format="%.1f", key="vs_comm",
-            )
+        # Commission comes from the Commission (%) input above (A-24).
+        cost_model_params["base_slippage_bps"] = st.sidebar.number_input(
+            "Base Slip (bps)", value=5.0, min_value=0.0, step=1.0,
+            format="%.1f", key="vs_base",
+        )
         cost_model_params["lookback"] = st.sidebar.number_input(
             "Vol Lookback", value=20, min_value=2, step=1,
             key="vs_lookback",
@@ -233,6 +286,12 @@ def render() -> dict:
             "Impact Coefficient (sigma)", value=0.05, min_value=0.001,
             max_value=1.0, step=0.01, format="%.3f",
         )
+        fixed_adv = st.sidebar.number_input(
+            "Fixed ADV ($, 0 = price x bar volume)", value=0.0, min_value=0.0,
+            step=1e6, format="%.0f", key="sq_adv",
+        )
+        if fixed_adv > 0:
+            cost_model_params["adv"] = fixed_adv
 
     # ── Risk Manager ────────────────────────────────────────────────
     st.sidebar.markdown('<div class="section-header">Risk Controls</div>',
@@ -255,6 +314,13 @@ def render() -> dict:
                     "Vol Lookback", value=20, min_value=2, step=1,
                     key="rm_vol_lb",
                 )
+            risk_manager_params["vol_target_mode"] = st.sidebar.selectbox(
+                "Vol Target Mode", ["asset", "portfolio"], key="rm_vol_mode",
+                format_func=lambda m: {"asset": "Per asset (default)",
+                                       "portfolio": "Portfolio (w'Σw)"}[m],
+                help="Per asset: each asset scaled by its own vol. Portfolio: the "
+                     "whole position scaled so its covariance-based vol hits the target.",
+            )
 
         rm_c3, rm_c4 = st.sidebar.columns(2)
         with rm_c3:
@@ -317,19 +383,26 @@ def render() -> dict:
 
     # ── Advanced Engine Settings ────────────────────────────────────
     with st.sidebar.expander("Advanced Settings", expanded=False):
+        # ctx stores risk_free_rate post-division; the widget shows percent.
         risk_free_rate = st.number_input(
-            "Risk-Free Rate (%)", value=0.0, min_value=0.0,
+            "Risk-Free Rate (%)",
+            value=_pref_float("risk_free_rate", 0.0) * 100.0,
+            min_value=0.0,
             max_value=20.0, step=0.5, format="%.2f", key="adv_rfr",
         ) / 100.0
         close_on_end = st.checkbox(
-            "Close Positions at End", value=False, key="adv_close",
+            "Close Positions at End",
+            value=bool(prefs.get("close_on_end", False)), key="adv_close",
         )
         compute_regimes = st.checkbox(
-            "Compute Regimes", value=True, key="adv_regimes",
+            "Compute Regimes",
+            value=bool(prefs.get("compute_regimes", True)), key="adv_regimes",
         )
         volume_limit_on = st.checkbox(
             "Volume Limit", value=False, key="adv_vol_on",
-        )
+            disabled=bool(no_volume_reason),
+            help=(f"Unavailable: {no_volume_reason}" if no_volume_reason else None),
+        ) and not no_volume_reason
         volume_limit = None
         if volume_limit_on:
             volume_limit = st.number_input(
@@ -337,7 +410,8 @@ def render() -> dict:
                 max_value=100.0, step=0.5, key="adv_vol_pct",
             ) / 100.0
         periods_per_year = st.number_input(
-            "Periods/Year (0 = auto)", value=0, min_value=0,
+            "Periods/Year (0 = auto)",
+            value=int(_pref_float("periods_per_year", 0)), min_value=0,
             max_value=525_600, step=1, key="adv_ppy",
         )
 
@@ -368,7 +442,6 @@ def render() -> dict:
         from ui.presets import (
             export_preset,
             list_presets,
-            load_preset,
             sanitize_name,
             save_preset,
         )
@@ -390,28 +463,33 @@ def render() -> dict:
                 key="btn_export_preset", use_container_width=True,
             )
 
-        saved = list_presets()
-        if saved:
-            load_name = st.selectbox("Load Preset", [""] + saved,
-                                     key="preset_load")
-            if load_name and st.button("Load", key="btn_load_preset",
-                                        use_container_width=True):
-                try:
-                    load_preset(load_name)
-                    st.info(f"Loaded preset: {load_name}. "
-                            f"Refresh the page to apply.")
-                except Exception as e:
-                    st.error(str(e))
+        # N-09 (user decision 2026-12-21): loading cannot yet apply all 15
+        # preset fields to the widgets, so it is disabled rather than shown
+        # as working. Saved presets stay on disk for a future batch.
+        if list_presets():
+            st.button("Load (not available yet)", key="btn_load_preset", disabled=True,
+                      use_container_width=True,
+                      help="Applying a saved preset to the sidebar is not implemented yet.")
 
     return ctx
 
 
-def _render_indicator_combo() -> tuple[list[Indicator], dict, dict]:
-    """Render the indicator combo builder. Returns (indicators, params, overrides)."""
+def _render_indicator_combo(caps=None) -> tuple[list[Indicator], dict, dict]:
+    """Render the indicator combo builder. Returns (indicators, params, overrides).
+
+    Indicators whose data_requirements ``caps`` does not meet are not offered
+    (A-new-1); nothing replaces them.
+    """
     st.sidebar.markdown('<div class="section-header">Indicators</div>',
                         unsafe_allow_html=True)
 
-    ind_names = list(_INDICATOR_MAP.keys())
+    ind_names = [ind.name for ind in eligible_pool(caps, list(_INDICATOR_MAP.values()))]
+    excluded = [n for n in _INDICATOR_MAP if n not in ind_names]
+    if excluded:
+        st.sidebar.caption("Unavailable for this data: " + ", ".join(excluded))
+        kept = st.session_state.get("combo_indicators")
+        if kept and any(n in excluded for n in kept):  # stale pick from other data
+            st.session_state["combo_indicators"] = [n for n in kept if n in ind_names]
     selected_ind_names = st.sidebar.multiselect(
         "Select indicators",
         options=ind_names,

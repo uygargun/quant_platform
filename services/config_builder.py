@@ -24,6 +24,26 @@ _VALID_COST_MODELS = {"flat", "spread", "vol_slippage", "sqrt_impact", "zero"}
 _VALID_POSITION_MODES = {"pyramiding", "one_position_only"}
 
 
+def ensure_supported_execution_model(execution_model) -> None:
+    """Reject execution models the engine does not implement.
+
+    The engine fills at next-bar open only. Accepting any other execution
+    model and silently ignoring it would misrepresent results, so anything
+    except the default next-open model (or ``None``) raises.
+    """
+    if execution_model is None:
+        return
+    from models.institutional import ExecutionModel
+
+    em = ExecutionModel.from_dict(execution_model)
+    if em.name != "next_open" or em.params:
+        raise ValueError(
+            f"execution_model {em.name!r} is not supported: the engine "
+            "only implements next-open fills. Omit execution_model, or "
+            "express costs via cost_model_type instead."
+        )
+
+
 def build_cost_model(
     cost_model_type: str,
     cost_model_params: dict[str, Any],
@@ -43,17 +63,33 @@ def build_cost_model(
         )
     if cost_model_type == "zero":
         return ZeroCost()
+    # A-24 (user decisions 2026-12-20): every model charges the request
+    # commission; spread / vol slippage / impact replace the request slippage.
+    # A model-specific commission_bps may only repeat the request's.
+    # Note: the recorded rates (build_config) describe the linear add-ons only
+    # and are consistent at build time; an approval or robustness cost check
+    # must use the effective cost (sum of costs / traded notional).
+    given = cost_model_params.get("commission_bps")
+    if cost_model_type != "flat" and given is not None:
+        if not isinstance(given, (int, float)) or abs(float(given) - commission_bps) > 1e-9:
+            raise ValueError(
+                f"{cost_model_type} commission_bps={given!r} conflicts with the request "
+                f"commission ({commission_bps} bps); the request commission is used"
+            )
     if cost_model_type == "spread":
-        return SpreadCost(spread_bps=cost_model_params.get("spread_bps", 5.0))
+        return SpreadCost(spread_bps=cost_model_params.get("spread_bps", 5.0),
+                          commission_bps=commission_bps)
     if cost_model_type == "vol_slippage":
         return VolSlippageCost(
             base_slippage_bps=cost_model_params.get("base_slippage_bps", 5.0),
-            commission_bps=cost_model_params.get("commission_bps", 5.0),
+            commission_bps=commission_bps,
             lookback=cost_model_params.get("lookback", 20),
         )
     if cost_model_type == "sqrt_impact":
-        return SqrtImpactCost(
+        return SqrtImpactCost(           # validates sigma >= 0 and adv > 0 (finite)
             sigma=cost_model_params.get("sigma", 0.05),
+            adv=cost_model_params.get("adv"),
+            commission_bps=commission_bps,
         )
     # Default: flat
     return FlatCost(bps=commission_bps + slippage_bps)
@@ -99,6 +135,7 @@ def build_risk_manager(params: dict[str, Any]) -> RiskManager:
         vol_balance=params.get("vol_balance", False),
         kelly_fraction=kelly_fraction,
         kelly_lookback=params.get("kelly_lookback", 252),
+        vol_target_mode=params.get("vol_target_mode", "asset"),   # B-08
     )
 
 
@@ -157,14 +194,20 @@ def build_config(
     if risk_manager_params:
         risk_manager = build_risk_manager(risk_manager_params)
 
+    # Record the rates actually charged (A-24): zero charges nothing; spread,
+    # vol slippage and impact replace the request slippage.
+    recorded_commission = 0.0 if cost_model_type == "zero" else commission
+    recorded_slippage = slippage if cost_model_type == "flat" else 0.0
     return BacktestConfig(
         initial_capital=capital,
-        commission_pct=commission,
-        slippage_pct=slippage,
+        commission_pct=recorded_commission,
+        slippage_pct=recorded_slippage,
         position_mode=position_mode,
         stop_loss_pct=stop_loss_pct,
         take_profit_pct=take_profit_pct,
-        cost_model=cost_model,
+        # 'flat' is commission + slippage: let the config build it from the
+        # rates so it follows later rate changes (N-06). Same model.
+        cost_model=None if cost_model_type == "flat" else cost_model,
         risk_manager=risk_manager,
         risk_free_rate=risk_free_rate,
         close_on_end=close_on_end,

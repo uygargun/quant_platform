@@ -4,7 +4,7 @@ Covers:
 - OHLCV correctness (open=first, high=max, low=min, close=last, volume=sum)
 - Monotonic timestamp checks
 - Cross-timeframe consistency (1m vs aggregated higher TF)
-- Market-gap awareness (no merging across gaps)
+- Intra-window gaps: one bar per window over all source bars (A-03)
 - Cache layer (write + read back)
 - load_timeframe fallback logic
 """
@@ -12,6 +12,7 @@ Covers:
 from datetime import UTC, datetime
 from pathlib import Path
 
+import numpy as np
 import polars as pl
 import pytest
 
@@ -257,11 +258,10 @@ class TestCrossTimeframeConsistency:
 
 class TestMarketGapAwareness:
     def test_gap_does_not_merge_bars(self, gapped_df: pl.DataFrame) -> None:
-        """A 30-min gap should prevent merging bars across the gap."""
+        """Segments 10:00-10:29 and 11:00-11:29 fall in different 1h windows, so
+        there are 2 partial bars (the gap itself does not split a window; see
+        TestIntraWindowGaps)."""
         result = resample_market_aware(gapped_df, "1h")
-        # With a 30-min gap > MAX_GAP_SECONDS (5 min), we get two session groups.
-        # The first group starts at 10:00, the second at 11:00.
-        # Neither has a full hour, so we get 2 partial 1h bars, not 1 merged bar.
         assert len(result) == 2
         # The second bar's open should come from the second segment
         assert result["open"][1] == pytest.approx(1.2000)
@@ -275,6 +275,84 @@ class TestMarketGapAwareness:
         """Total volume should be preserved even with gaps."""
         result = resample_market_aware(gapped_df, "5m")
         assert gapped_df["volume"].sum() == pytest.approx(result["volume"].sum())
+
+
+class TestIntraWindowGaps:
+    """A-03. Definition: per target window [s, s + d), open = first, high = max,
+    low = min, close = last, volume = sum over ALL source bars in the window,
+    with exactly one row per window timestamp. An intra-window hole (here longer
+    than the old 5-minute "session" threshold) must not split the bar into
+    fragments that share a timestamp; the engine then kept only the last one."""
+
+    @staticmethod
+    def _hour_with_hole() -> pl.DataFrame:
+        """10:00-10:59 1m bars, minutes 20-25 missing (10:19 -> 10:26, a 7-min
+        hole). Minute i: open 99.8 + i, high 100.5 + i, low 99.5 + i,
+        close 100 + i, volume 1; except the hour's low (90 at minute 5, before
+        the hole) and high (200 at minute 50, after it; the regular highs top
+        out at 159.5)."""
+        mins = [i for i in range(60) if not 20 <= i <= 25]
+        ts = [datetime(2024, 1, 2, 10, i, tzinfo=UTC) for i in mins]
+        return pl.DataFrame({
+            "timestamp_utc": ts,
+            "open": [99.8 + i for i in mins],
+            "high": [200.0 if i == 50 else 100.5 + i for i in mins],
+            "low": [90.0 if i == 5 else 99.5 + i for i in mins],
+            "close": [100.0 + i for i in mins],
+            "volume": [1.0] * len(mins),
+        })
+
+    def test_hole_mid_hour_gives_one_bar(self) -> None:
+        """One 1h row at 10:00: open 99.8 (minute 0), high 200, low 90,
+        close 159 (minute 59), volume 54 (60 minutes minus 6 missing)."""
+        r = resample_market_aware(self._hour_with_hole(), "1h")
+        assert r.select("timestamp_utc", "open", "high", "low", "close", "volume").rows() == [
+            (datetime(2024, 1, 2, 10, 0, tzinfo=UTC), 99.8, 200.0, 90.0, 159.0, 54.0)]
+
+    def test_engine_frame_keeps_the_full_bar(self) -> None:
+        """Before the fix _validate silently kept the post-hole fragment, so the
+        engine saw low 125.5 (minute 26) instead of the hour's low 90."""
+        from services.data_service import _polars_to_engine_df
+
+        pdf = _polars_to_engine_df(resample_market_aware(self._hour_with_hole(), "1h"))
+        assert len(pdf) == 1
+        assert (pdf["open"].iloc[0], pdf["low"].iloc[0]) == (99.8, 90.0)
+
+    @pytest.mark.parametrize("tf", ["5m", "1h", "4h", "1d", "3d", "1w"])
+    def test_matches_manual_window_aggregation(self, tf: str) -> None:
+        """Invariant on 12 days of seeded 1m data with random holes (including
+        multi-hour ones and a weekend): unique timestamps, and every row equals
+        the aggregation of the source rows truncated to its window."""
+        rng = np.random.default_rng(20260319)
+        start = datetime(2024, 1, 3, tzinfo=UTC)
+        ts = pl.datetime_range(start, datetime(2024, 1, 15, tzinfo=UTC), "1m",
+                               closed="left", eager=True)
+        keep = rng.random(len(ts)) > 0.02
+        for a in rng.integers(0, len(ts) - 400, 25):  # holes of 6..400 minutes
+            keep[a:a + int(rng.integers(6, 400))] = False
+        n = int(keep.sum())
+        close = 100 + rng.standard_normal(n).cumsum()
+        df = pl.DataFrame({
+            "timestamp_utc": ts.filter(pl.Series(keep)),
+            "open": close + rng.uniform(-0.5, 0.5, n),
+            "high": close + rng.uniform(0.5, 1.0, n),
+            "low": close - rng.uniform(0.5, 1.0, n),
+            "close": close,
+            "volume": rng.uniform(1, 10, n),
+        })
+        r = resample_market_aware(df, tf)
+        assert r["timestamp_utc"].is_unique().all()
+        manual = (
+            df.with_columns(pl.col("timestamp_utc").dt.truncate(TIMEFRAME_MAP[tf]).alias("w"))
+            .group_by("w", maintain_order=True)
+            .agg(pl.col("open").first(), pl.col("high").max(), pl.col("low").min(),
+                 pl.col("close").last(), pl.col("volume").sum())
+            .sort("w")
+        )
+        assert r["timestamp_utc"].to_list() == manual["w"].to_list()
+        for c in ("open", "high", "low", "close"):
+            assert r[c].to_list() == manual[c].to_list(), c
+        np.testing.assert_allclose(r["volume"].to_numpy(), manual["volume"].to_numpy(), rtol=1e-12)
 
 
 # ---------------------------------------------------------------------------

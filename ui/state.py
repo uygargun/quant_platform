@@ -14,6 +14,8 @@ from datetime import datetime
 import pandas as pd
 import streamlit as st
 
+from storage.run_status import HISTORY_SCAN_LIMIT
+
 logger = logging.getLogger(__name__)
 
 _MAX_HISTORY = 10
@@ -130,6 +132,19 @@ def format_params_short(params: dict) -> str:
     return ", ".join(f"{k}={v}" for k, v in params.items())
 
 
+def slim_output(out, internals: dict | None = None) -> dict:
+    """Copy a service response for history storage, dropping heavy internals.
+
+    Responses carry the full price/signal DataFrames in ``_internals``;
+    storing those per history entry balloons session memory. This keeps
+    every serializable field and attaches only the *internals* explicitly
+    passed (e.g. ``{"result": result}`` for the backtest detail view).
+    """
+    slim = {k: v for k, v in out.items() if k != "_internals"}
+    slim["_internals"] = internals or {}
+    return slim
+
+
 # ─── Persistent history ─────────────────────────────────────────────
 
 def persistent_history(
@@ -171,6 +186,56 @@ def persistent_history(
         }
         entries.append(entry)
     return entries
+
+
+def saved_history(
+    limit: int = 50,
+    include_hidden: bool = False,
+    scan_limit: int = HISTORY_SCAN_LIMIT,
+) -> tuple[list[dict], dict]:
+    """Saved runs with their reproducibility status (R3-lite).
+
+    Fetches the newest *scan_limit* runs once, classifies each with
+    ``storage.run_status.classify_run`` and keeps at most *limit* visible
+    ones: only REPRODUCIBLE runs unless *include_hidden*. Entries have the
+    ``persistent_history`` format plus ``status``, ``status_label`` and
+    ``status_reasons``. Returns ``(entries, summary)`` with summary
+    ``{scanned, hidden_legacy, hidden_not_reproducible, scan_limit_reached}``.
+    """
+    from storage.run_status import select_visible
+
+    summary = {"scanned": 0, "hidden_legacy": 0, "hidden_not_reproducible": 0,
+               "scan_limit_reached": False}
+    try:
+        from storage.integration import get_store_for_streamlit
+        store = get_store_for_streamlit()
+        if store is None:
+            return [], summary
+    except Exception:
+        logger.debug("RunStore unavailable", exc_info=True)
+        return [], summary
+
+    records = store.query(limit=scan_limit, order="desc")
+    visible, summary = select_visible(records, limit=limit,
+                                      include_hidden=include_hidden,
+                                      scan_limit=scan_limit)
+    entries = []
+    for r, status in visible:
+        entries.append({
+            "id": r.run_id,
+            "timestamp": r.created_at,
+            "type": r.run_type,
+            "label": _build_label(r),
+            "metrics": r.metrics or {},
+            "equity_curve": None,       # lazy — loaded on demand
+            "full_output": _rebuild_output(r),
+            "persistent": True,
+            "has_equity": r.has_equity,
+            "status": status.status,
+            "status_label": status.label,
+            "status_reasons": status.reasons,
+        })
+    return entries, summary
 
 
 def load_persistent_equity(run_id: str) -> pd.Series | None:

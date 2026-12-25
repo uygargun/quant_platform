@@ -11,14 +11,20 @@ Signal logic:
   Compute z-score of close vs rolling mean/std.
   Mean reversion: short when z > entry_z, long when z < -entry_z.
   Continuous mode: clip(-z / entry_z, -1, 1).
-  Binary mode: -1 when z > entry_z, +1 when z < -entry_z, 0 when |z| < exit_z.
+  Binary mode (stateful, A-10): enter -1 at z >= entry_z, +1 at z <= -entry_z;
+  a long exits when z > -exit_z (back inside the exit band or across the
+  mean), a short when z < exit_z; an opposite entry flips the position.
+  Entries are inclusive, exits strict. exit_z >= entry_z makes the rule
+  stateless (every such value gives the same output). A window with std 0
+  or a NaN close gives z = 0, which exits when exit_z > 0 but holds when
+  exit_z = 0.
   Warmup period outputs 0.0.
 """
 from __future__ import annotations
 
 import pandas as pd
 
-from strategy.base import BaseStrategy
+from strategy.base import BaseStrategy, hold_positions
 
 
 class ZScoreMeanReversion(BaseStrategy):
@@ -39,11 +45,14 @@ class ZScoreMeanReversion(BaseStrategy):
         z_score = z_score.fillna(0.0)
 
         if mode == "binary":
-            signal = pd.Series(0.0, index=df.index)
-            signal[z_score >= entry_z] = -1.0   # short: overbought
-            signal[z_score <= -entry_z] = 1.0   # long: oversold
-            # Inside exit zone: flat
-            signal[(z_score.abs() < exit_z)] = 0.0
+            warm = pd.Series(range(len(df)), index=df.index) >= lookback
+            z = z_score
+            signal = pd.Series(hold_positions(
+                warm & (z <= -entry_z),            # long: oversold
+                warm & (z >= entry_z),             # short: overbought
+                ~warm | (z > -exit_z),             # long reverted
+                ~warm | (z < exit_z),              # short reverted
+            ), index=df.index)
         else:
             # Continuous: invert z-score (mean reversion) and normalize by entry_z
             signal = (-z_score / entry_z).clip(-1.0, 1.0)

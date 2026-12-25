@@ -381,3 +381,190 @@ class TestBenchmarks:
         assert throughput > 1_000_000, (
             f"Expected >1M bars/sec, got {throughput:,.0f}"
         )
+
+
+# ── A-14: the Numba path must report the final open position ─────────
+
+def _a14_case():
+    idx = pd.date_range("2020-01-01", periods=3, freq="D", tz="UTC")
+    df = pd.DataFrame({"open": [100.0, 100, 108], "high": [101.0, 101, 111],
+                       "low": [99.0, 99, 107], "close": [100.0, 100, 110],
+                       "volume": 1e6}, index=idx)
+    return df, pd.DataFrame({"signal": 1.0}, index=idx)
+
+
+def test_numba_open_positions_hand_values():
+    """A-14. Capital 10000, weight 1, FlatCost 10 bps: buy 100 sh @100 (cost 10);
+    at the 108 open the weight is 100*108/9990 = 1.081 > 1 + 0.05 band, so trim
+    to 9990/108 = 92.5 sh (7.5 sold). Open at the end: long 92.5 sh, avg 100,
+    mark 110, unrealized = 92.5*10 - 10*(92.5/100) = 915.75. Before the fix the
+    Numba path returned an empty frame."""
+    from engine.costs import FlatCost
+
+    df, sig = _a14_case()
+    bt = Backtester(BacktestConfig(cost_model=FlatCost(bps=10)))
+    assert bt._can_use_numba()
+    op = bt.run(df, sig).open_positions
+    assert len(op) == 1
+    row = op.iloc[0]
+    assert row["side"] == "long"
+    assert row["timestamp"] == df.index[-1]
+    assert (row["shares"], row["avg_entry"], row["mark_price"]) == pytest.approx(
+        (92.5, 100.0, 110.0), abs=1e-9)
+    assert row["unrealized_pnl"] == pytest.approx(915.75, abs=1e-9)
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_numba_open_positions_equal_python(seed):
+    """Same inputs through both paths (Python forced by a stop that never
+    triggers) give identical open positions, long, short or flat."""
+    from engine.costs import FlatCost
+
+    rng = np.random.default_rng(seed)
+    n = 200
+    c = 100 * np.cumprod(1 + rng.normal(0, 0.01, n))
+    o = np.roll(c, 1) * (1 + rng.normal(0, 0.002, n))
+    o[0] = 100.0
+    idx = pd.date_range("2020-01-01", periods=n, freq="D", tz="UTC")
+    df = pd.DataFrame({"open": o, "high": np.maximum(o, c) * 1.001,
+                       "low": np.minimum(o, c) * 0.999, "close": c, "volume": 1e6}, index=idx)
+    w = np.clip(np.cumsum(rng.normal(0, 0.3, n)) / 5, -1, 1)
+    w[-5:] = [0.0, 1.0, -1.0, 0.0, 0.0][seed % 5]
+    sig = pd.DataFrame({"signal": w}, index=idx)
+    cfg = dict(cost_model=FlatCost(bps=5))
+    nb = Backtester(BacktestConfig(**cfg))
+    py = Backtester(BacktestConfig(stop_loss_pct=0.99, **cfg))
+    assert nb._can_use_numba() and not py._can_use_numba()
+    a, b = nb.run(df, sig).open_positions, py.run(df, sig).open_positions
+    assert len(a) == len(b)
+    # Same shape even when flat (the pre-fix Numba frame had no columns at all).
+    assert list(a.columns) == list(b.columns)
+    assert list(a.dtypes) == list(b.dtypes) or len(b) == 0
+    if len(b):
+        pd.testing.assert_frame_equal(a.reset_index(drop=True), b.reset_index(drop=True),
+                                      rtol=1e-10)
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_numba_accounting_identity_with_open_position(seed):
+    """A-14 identity on the default (Numba) path: final equity - capital =
+    realized trade P&L + unrealized P&L of the open position. Before the fix
+    the unrealized part was missing whenever the run ended in a position."""
+    from engine.costs import FlatCost
+
+    rng = np.random.default_rng(1000 + seed)
+    n = 250
+    c = 100 * np.cumprod(1 + rng.normal(0, 0.01, n))
+    o = np.roll(c, 1) * (1 + rng.normal(0, 0.002, n))
+    o[0] = 100.0
+    idx = pd.date_range("2020-01-01", periods=n, freq="D", tz="UTC")
+    df = pd.DataFrame({"open": o, "high": np.maximum(o, c) * 1.001,
+                       "low": np.minimum(o, c) * 0.999, "close": c, "volume": 1e6}, index=idx)
+    w = np.clip(np.cumsum(rng.normal(0, 0.3, n)) / 5, -1, 1)
+    w[-3:] = 0.8 if seed % 2 == 0 else -0.8
+    bt = Backtester(BacktestConfig(cost_model=FlatCost(bps=8)))
+    assert bt._can_use_numba()
+    r = bt.run(df, pd.DataFrame({"signal": w}, index=idx))
+    assert len(r.open_positions) == 1
+    realized = float(r.trades["pnl"].sum()) if len(r.trades) else 0.0
+    unrealized = float(r.open_positions["unrealized_pnl"].sum())
+    assert r.equity_curve.iloc[-1] - 10_000.0 == pytest.approx(realized + unrealized, abs=1e-8)
+
+
+# ── Batch B11: E-06 close_on_end on the Numba path ───────────────────
+
+def _e06_frame(n=600, seed=5, zero_last=False, end="long"):
+    df, sig = _make_synthetic(n, seed)
+    sig = sig.copy()
+    if end == "long":
+        sig.iloc[-50:] = 0.6                  # a position is open at the end
+    elif end == "short":
+        sig.iloc[-50:] = -0.6
+    elif end == "flat":
+        sig.iloc[-50:] = 0.0
+    elif end == "last_fill":                  # opened by the very last fill
+        sig.iloc[:] = 0.0
+        sig.iloc[-2] = 0.7
+    if zero_last:
+        df = df.copy()
+        df.iloc[-1, df.columns.get_loc("volume")] = 0.0
+    return df, sig
+
+
+def _e06_configs():
+    from engine.costs import SpreadCost, SqrtImpactCost, VolSlippageCost
+    from engine.risk import RiskManager
+    yield "flat", BacktestConfig(close_on_end=True, compute_regimes=False)
+    yield "spread", BacktestConfig(close_on_end=True, compute_regimes=False,
+                                   cost_model=SpreadCost(8.0, commission_bps=2.0))
+    yield "volslip", BacktestConfig(close_on_end=True, compute_regimes=False,
+                                    cost_model=VolSlippageCost(5.0, commission_bps=2.0))
+    yield "sqrt", BacktestConfig(close_on_end=True, compute_regimes=False,
+                                 cost_model=SqrtImpactCost(sigma=0.05, commission_bps=2.0))
+    yield "vol_limit", BacktestConfig(close_on_end=True, compute_regimes=False, volume_limit=0.5)
+    yield "band_fin", BacktestConfig(close_on_end=True, compute_regimes=False,
+                                     rebalance_band=0.1, debit_rate=0.05, credit_rate=0.02,
+                                     short_borrow_rate=0.01)
+    yield "risk", BacktestConfig(close_on_end=True, compute_regimes=False,
+                                 risk_manager=RiskManager(vol_target=0.15, max_leverage=1.5))
+    yield "sqrt_fixed_adv", BacktestConfig(
+        close_on_end=True, compute_regimes=False,
+        cost_model=SqrtImpactCost(sigma=0.05, adv=5e6, commission_bps=2.0))
+    yield "max_gross", BacktestConfig(close_on_end=True, compute_regimes=False,
+                                      max_gross_leverage=0.5)
+
+
+@pytest.mark.skipif(not HAS_NUMBA, reason="numba not installed")
+@pytest.mark.parametrize("end", ["long", "short", "flat", "last_fill"])
+@pytest.mark.parametrize("zero_last", [False, True], ids=["fill_at_end", "zero_volume_last"])
+@pytest.mark.parametrize("name", [n for n, _ in _e06_configs()])
+def test_close_on_end_numba_equals_python(name, zero_last, end, monkeypatch):
+    """E-06 (user decision 2026-12-21): close_on_end runs on the Numba path
+    with the Python path's exact liquidation: at the last close, costed with
+    the last bar's reference volume; on a zero-volume last bar (usable
+    volume elsewhere) the position stays open (B-05). Equity, trades, open
+    positions, costs and turnover equal the Python path."""
+    import engine.backtest as eb
+    cfg = dict(_e06_configs())[name]
+    df, sig = _e06_frame(zero_last=zero_last, end=end)
+    used = []
+    real = eb.Backtester._run_numba
+
+    def spy(self, *a, **k):
+        used.append(True)
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(eb.Backtester, "_run_numba", spy)
+    nb = Backtester(cfg).run(df, sig)
+    assert used, "close_on_end must use the Numba path"
+    monkeypatch.setattr(eb.Backtester, "_can_use_numba", lambda self: False)
+    py = Backtester(cfg).run(df, sig)
+    np.testing.assert_allclose(nb.equity_curve.values, py.equity_curve.values, rtol=1e-12)
+    pd.testing.assert_frame_equal(nb.trades.reset_index(drop=True),
+                                  py.trades.reset_index(drop=True), check_dtype=False)
+    # Left open only if a position exists before the zero-volume last bar;
+    # "last_fill" opens AT bar n-1, which a zero-volume bar blocks (B-05).
+    open_at_end = zero_last and end in ("long", "short")
+    assert len(nb.open_positions) == len(py.open_positions) == (1 if open_at_end else 0)
+    assert nb.financing_paid == pytest.approx(py.financing_paid, rel=1e-12, abs=1e-12)
+    np.testing.assert_allclose(nb.benchmark_equity.values, py.benchmark_equity.values,
+                               rtol=1e-12)
+    assert nb.costs_paid == pytest.approx(py.costs_paid, rel=1e-12)
+    assert nb.traded_notional == pytest.approx(py.traded_notional, rel=1e-12)
+    assert nb.metrics["total_trades"] == py.metrics["total_trades"]
+
+
+@pytest.mark.skipif(not HAS_NUMBA, reason="numba not installed")
+def test_still_python_only_features_are_routed_to_python():
+    """SL/TP, one-position mode, Kelly and portfolio vol targeting stay on the
+    Python path (documented)."""
+    from config import PositionMode
+    from engine.risk import RiskManager
+    for cfg in (BacktestConfig(close_on_end=True, stop_loss_pct=0.02),
+                BacktestConfig(take_profit_pct=0.05),
+                BacktestConfig(position_mode=PositionMode.ONE_POSITION_ONLY),
+                BacktestConfig(risk_manager=RiskManager(kelly_fraction=0.5)),
+                BacktestConfig(risk_manager=RiskManager(vol_target=0.1,
+                                                        vol_target_mode="portfolio"))):
+        assert not Backtester(cfg)._can_use_numba()
+    assert Backtester(BacktestConfig(close_on_end=True))._can_use_numba()

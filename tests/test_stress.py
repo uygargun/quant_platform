@@ -690,11 +690,16 @@ class TestReconciliationWithRiskManager:
         sigs = rng.uniform(-2, 2, n)
         sigs[-5:] = 0.0
 
+        vol_target = rng.uniform(0.10, 0.30)
+        mpw = rng.uniform(0.5, 2.0)
+        lev = rng.uniform(1.0, 3.0)
+        # N-12: single-asset runs reject max_leverage < max_position_weight
+        # (covered by tests/test_n12_guard.py); same draws, same order.
         rm = RiskManager(
-            vol_target=rng.uniform(0.10, 0.30),
+            vol_target=vol_target,
             vol_lookback=20,
-            max_position_weight=rng.uniform(0.5, 2.0),
-            max_leverage=rng.uniform(1.0, 3.0),
+            max_position_weight=mpw,
+            max_leverage=max(lev, mpw),
             dd_thresholds=[(0.15, 0.5), (0.30, 0.0)],
         )
         cfg = BacktestConfig(
@@ -747,12 +752,18 @@ class TestFuzz:
         sigs[-3:] = 0.0
 
         vol_target = rng.choice([None, 0.10, 0.20, 0.40])
+        vol_lookback = rng.integers(10, 30)
+        mpw = rng.uniform(0.3, 3.0)
+        lev = rng.uniform(0.5, 5.0)
+        dd_thresholds = [(0.10, 0.5), (0.25, 0.0)] if rng.random() > 0.5 else []
+        # N-12: single-asset runs reject max_leverage < max_position_weight
+        # (covered by tests/test_n12_guard.py); same draws, same order.
         rm = RiskManager(
             vol_target=vol_target,
-            vol_lookback=rng.integers(10, 30),
-            max_position_weight=rng.uniform(0.3, 3.0),
-            max_leverage=rng.uniform(0.5, 5.0),
-            dd_thresholds=[(0.10, 0.5), (0.25, 0.0)] if rng.random() > 0.5 else [],
+            vol_lookback=vol_lookback,
+            max_position_weight=mpw,
+            max_leverage=max(lev, mpw),
+            dd_thresholds=dd_thresholds,
         )
         cfg = BacktestConfig(
             initial_capital=rng.uniform(1000, 100_000),

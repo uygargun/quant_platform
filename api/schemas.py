@@ -6,17 +6,24 @@ Pydantic models and service dataclasses — the engine never sees Pydantic.
 """
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 # ─── Request models ────────────────────────────────────────────────────
 
 class DatasetRefModel(BaseModel):
+    """A catalog generation to load exactly (D-03): the generation and its
+    files must match source / symbol / timeframe / layer and their registered
+    hashes, or the request fails with 422. Only the gold cache registers
+    generations today. ``end``: a date-only value
+    ("YYYY-MM-DD") includes that whole day; a datetime is inclusive as given.
+    ``layer`` is required (no default; never inferred from the timeframe)."""
+
     source: str
     symbol: str
     timeframe: str = "1m"
-    layer: str = "silver"
+    layer: Literal["raw", "bronze", "silver", "gold"]
     generation_id: str | None = None
     snapshot: str | None = None
     start: str | None = None
@@ -46,7 +53,6 @@ class BacktestIn(BaseModel):
         default="", description="Legacy path to OHLCV CSV file",
     )
     dataset_ref: DatasetRefModel | None = None
-    validation_config: ValidationConfigModel | None = None
     execution_model: ExecutionModelIn | None = None
     research_mode: bool = False
     params: dict[str, Any] = Field(
@@ -54,8 +60,10 @@ class BacktestIn(BaseModel):
         description="Strategy-specific parameters (e.g. {fast: 10, slow: 30})",
     )
     capital: float = Field(default=10_000.0, gt=0, description="Initial capital")
-    commission: float = Field(default=5.0, ge=0, description="Commission in bps")
-    slippage: float = Field(default=2.0, ge=0, description="Slippage in bps")
+    commission: float = Field(default=0.05, ge=0, le=5,
+                              description="Commission in % of notional (0.05 = 5 bps)")
+    slippage: float = Field(default=0.02, ge=0, le=5,
+                            description="Slippage in % of notional (0.02 = 2 bps)")
     run_validation: bool = Field(
         default=False,
         alias="validate",
@@ -68,19 +76,22 @@ class BacktestIn(BaseModel):
 class MonteCarloIn(BaseModel):
     """POST /montecarlo request body."""
     strategy_name: str = Field(...)
-    data_path: str = Field(...)
+    data_path: str = Field(
+        default="", description="Legacy path to OHLCV CSV file (or use dataset_ref)",
+    )
     dataset_ref: DatasetRefModel | None = None
     execution_model: ExecutionModelIn | None = None
     research_mode: bool = False
     params: dict[str, Any] = Field(default_factory=dict)
     capital: float = Field(default=10_000.0, gt=0)
-    commission: float = Field(default=5.0, ge=0)
-    slippage: float = Field(default=2.0, ge=0)
+    commission: float = Field(default=0.05, ge=0, le=5)
+    slippage: float = Field(default=0.02, ge=0, le=5)
     n_paths: int = Field(default=1000, ge=10, le=100_000, description="Resampled paths")
     method: str = Field(default="block", pattern="^(bootstrap|block)$")
     block_size: int = Field(default=20, ge=2)
     ruin_threshold: float = Field(
-        default=0.5, gt=0, le=1, description="Fraction of capital (e.g. 0.5 = -50%)",
+        default=0.5, gt=0, le=1,
+        description="Max drawdown from peak counted as ruin, as a fraction (0.5 = -50%)",
     )
     seed: int | None = Field(default=None)
 
@@ -90,7 +101,6 @@ class OptimizationIn(BaseModel):
     strategy_name: str = Field(...)
     data_path: str = Field(default="")
     dataset_ref: DatasetRefModel | None = None
-    validation_config: ValidationConfigModel | None = None
     execution_model: ExecutionModelIn | None = None
     research_mode: bool = False
     manual_reruns: int = 0
@@ -98,8 +108,8 @@ class OptimizationIn(BaseModel):
         ..., description="Parameter grid: each key maps to list of values to sweep",
     )
     capital: float = Field(default=10_000.0, gt=0)
-    commission: float = Field(default=5.0, ge=0)
-    slippage: float = Field(default=2.0, ge=0)
+    commission: float = Field(default=0.05, ge=0, le=5)
+    slippage: float = Field(default=0.02, ge=0, le=5)
     target: str = Field(default="sharpe", description="Metric to optimize")
     minimize: bool = Field(default=False)
     n_jobs: int = Field(default=1, ge=1)
@@ -111,7 +121,6 @@ class BayesianOptimizationIn(BaseModel):
     strategy_name: str = Field(...)
     data_path: str = Field(default="")
     dataset_ref: DatasetRefModel | None = None
-    validation_config: ValidationConfigModel | None = None
     execution_model: ExecutionModelIn | None = None
     research_mode: bool = False
     manual_reruns: int = 0
@@ -119,8 +128,8 @@ class BayesianOptimizationIn(BaseModel):
         ..., description="Parameter space: ranges (low, high), stepped ranges, or [choices]",
     )
     capital: float = Field(default=10_000.0, gt=0)
-    commission: float = Field(default=5.0, ge=0)
-    slippage: float = Field(default=2.0, ge=0)
+    commission: float = Field(default=0.05, ge=0, le=5)
+    slippage: float = Field(default=0.02, ge=0, le=5)
     target: str = Field(default="sharpe", description="Metric to optimize")
     minimize: bool = Field(default=False)
     n_trials: int = Field(default=100, ge=1, le=10_000)
@@ -141,8 +150,8 @@ class ResearchIn(BaseModel):
     research_mode: bool = False
     manual_reruns: int = 0
     capital: float = Field(default=10_000.0, gt=0)
-    commission: float = Field(default=5.0, ge=0)
-    slippage: float = Field(default=2.0, ge=0)
+    commission: float = Field(default=0.05, ge=0, le=5)
+    slippage: float = Field(default=0.02, ge=0, le=5)
     trials: int = Field(default=100, ge=1)
     top_k: int = Field(default=5, ge=1)
     holdout: float = Field(default=30.0, ge=0, le=90, description="Holdout % for test set")
@@ -261,10 +270,12 @@ class SelectedStrategy(BaseModel):
     indicator_names: list[str]
     best_params: dict[str, Any]
     sharpe: float
-    deflated_sharpe: float
-    robustness: float
+    deflated_sharpe: float | None = None
+    robustness: float | None = None
     decision: str
     is_holdout: bool
+    pipeline_deflated_sharpe: float | None = None
+    holdout_sharpe: float | None = None
 
 
 class ResearchOut(BaseModel):

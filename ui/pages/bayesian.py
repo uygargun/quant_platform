@@ -1,6 +1,7 @@
 """Bayesian Optimization tab — Optuna-based smart parameter search."""
 from __future__ import annotations
 
+import math
 import os
 
 import pandas as pd
@@ -8,8 +9,17 @@ import streamlit as st
 
 from strategy import IndicatorComboStrategy
 from ui import charts, components
-from ui.state import add_history, get_state
+from ui.state import add_history, get_state, slim_output
 
+# Default search spaces shown in the page's text boxes (spec grammar: see
+# ``_split_spec``).
+_DEFAULT_SPACES: dict[str, dict] = {
+    "sma_cross": {"fast": "5,30", "slow": "20,80"},
+    "rsi": {"period": "5,30", "oversold": "20,40", "overbought": "60,80"},
+    "donchian": {"period": "5,60"},
+    "zscore": {"lookback": "5,50", "entry_z": "1.0,3.5,float",
+               "exit_z": "0.1,1.5,float"},
+}
 
 def render_bayesian_results(
     out: dict,
@@ -61,21 +71,20 @@ def render_bayesian_results(
         key=f"{key_prefix}_equity",
     )
 
-    # Download report
-    from services.report_export import ReportExporter
-    html = ReportExporter().generate_html(
-        title=f"Bayesian Optimization Report — Best: {out['best_params']}",
-        equity_curve=best_result.equity_curve,
-        metrics=best_result.metrics,
-        trades=best_result.trades if len(best_result.trades) > 0 else None,
-        regimes=best_result.regimes,
-        benchmark=best_result.benchmark_equity,
-    )
-    st.download_button(
-        "Download Report", html,
-        "bayesian_report.html", "text/html",
-        key=f"{key_prefix}_download",
-    )
+    # Download report (generated on demand, not per rerun)
+    def _report() -> str:
+        from services.report_export import ReportExporter
+        return ReportExporter().generate_html(
+            title=f"Bayesian Optimization Report — Best: {out['best_params']}",
+            equity_curve=best_result.equity_curve,
+            metrics=best_result.metrics,
+            trades=best_result.trades if len(best_result.trades) > 0 else None,
+            regimes=best_result.regimes,
+            benchmark=best_result.benchmark_equity,
+        )
+
+    components.report_download(_report, "bayesian_report.html",
+                               key=f"{key_prefix}_report")
 
     # Convergence chart
     opt_result = out["_internals"]["opt_result"]
@@ -137,13 +146,6 @@ def render(tab, ctx: dict) -> None:
         """, unsafe_allow_html=True)
 
         # ── Parameter space definition ───────────────────────────────
-        _DEFAULT_SPACES: dict[str, dict] = {
-            "sma_cross": {"fast": "5,30", "slow": "20,80"},
-            "rsi": {"period": "5,30", "oversold": "20,40", "overbought": "60,80"},
-            "donchian": {"period": "5,60"},
-            "zscore": {"lookback": "5,50", "entry_z": "1.0,3.5,float",
-                       "exit_z": "0.1,1.5,float"},
-        }
         if strategy_name == "indicator_combo" and selected_indicators:
             space = IndicatorComboStrategy.build_param_space(selected_indicators)
             space_defaults = {}
@@ -158,8 +160,9 @@ def render(tab, ctx: dict) -> None:
             space_defaults = _DEFAULT_SPACES.get(strategy_name, {})
 
         st.caption(
-            "Enter parameter ranges as `low,high` (int by default). "
-            "Tick **float** for continuous range, or enter `v1,v2,v3` for categorical."
+            "`low,high` = range (int unless a bound has decimals; tick **float** "
+            "for a float range) · `low,high,step=S` = stepped range · "
+            "`v` or `v1,v2,v3` = discrete choices."
         )
         param_space = {}
         if space_defaults:
@@ -172,9 +175,13 @@ def render(tab, ctx: dict) -> None:
                         "float", value=pdefault.endswith(",float"),
                         key=f"bay_float_{pname}",
                     )
-                    param_space[pname] = _parse_param_spec(
-                        raw, force_float=force_float,
-                    )
+                    try:
+                        param_space[pname] = _parse_param_spec(
+                            raw, force_float=force_float,
+                        )
+                    except ValueError as e:
+                        st.error(f"{pname}: {e}")
+                        st.stop()
 
         # ── Optimize execution parameters ────────────────────────────
         st.markdown(
@@ -220,17 +227,14 @@ def render(tab, ctx: dict) -> None:
                         "Stop-Loss range (%)",
                         value="0.5,10.0,float",
                         key="bay_space_stop_loss",
+                        help="Percent. lo,hi = range · lo,hi,step=S = stepped range · "
+                             "v1,v2,v3 = discrete choices.",
                     )
-                    sl_spec = _parse_param_spec(sl_raw)
-                    # Convert percentage to decimal
-                    if isinstance(sl_spec, tuple):
-                        if isinstance(sl_spec[-1], str) and sl_spec[-1] == "float":
-                            nums = [v / 100.0 for v in sl_spec[:-1]
-                                    if isinstance(v, (int, float))]
-                            sl_spec = tuple(nums) + ("float",)
-                        else:
-                            sl_spec = tuple(v / 100.0 for v in sl_spec)
-                    param_space["stop_loss_pct"] = sl_spec
+                    try:
+                        param_space["stop_loss_pct"] = _pct_spec(sl_raw)
+                    except ValueError as e:
+                        st.error(f"Stop-Loss range: {e}")
+                        st.stop()
                 col_idx += 1
             if bay_opt_tp:
                 with eg_cols[col_idx]:
@@ -238,16 +242,14 @@ def render(tab, ctx: dict) -> None:
                         "Take-Profit range (%)",
                         value="1.0,20.0,float",
                         key="bay_space_take_profit",
+                        help="Percent. lo,hi = range · lo,hi,step=S = stepped range · "
+                             "v1,v2,v3 = discrete choices.",
                     )
-                    tp_spec = _parse_param_spec(tp_raw)
-                    if isinstance(tp_spec, tuple):
-                        if isinstance(tp_spec[-1], str) and tp_spec[-1] == "float":
-                            nums = [v / 100.0 for v in tp_spec[:-1]
-                                    if isinstance(v, (int, float))]
-                            tp_spec = tuple(nums) + ("float",)
-                        else:
-                            tp_spec = tuple(v / 100.0 for v in tp_spec)
-                    param_space["take_profit_pct"] = tp_spec
+                    try:
+                        param_space["take_profit_pct"] = _pct_spec(tp_raw)
+                    except ValueError as e:
+                        st.error(f"Take-Profit range: {e}")
+                        st.stop()
 
         # ── Optimization settings ────────────────────────────────────
         oc1, oc2, oc3 = st.columns(3)
@@ -353,7 +355,9 @@ def render(tab, ctx: dict) -> None:
                       f"target={bay_target} · {os.path.basename(ctx['data_path'])}",
                 metrics=best_metrics,
                 equity_curve=best_eq,
-                full_output=out,
+                full_output=slim_output(
+                    out, {"opt_result": out["_internals"]["opt_result"]},
+                ),
                 opt_target=bay_target,
                 opt_top=bay_top,
                 opt_param_grid={},
@@ -375,61 +379,115 @@ def render(tab, ctx: dict) -> None:
             )
 
 
-def _parse_param_spec(raw: str, *, force_float: bool = False):
-    """Parse a parameter spec string into a param_space value.
+def _split_spec(raw: str):
+    """Tokenise a spec: (values, step, float_marker).
 
-    Formats:
-        "5,30"          -> (5, 30)        int range   (or float if force_float)
-        "5,30,5"        -> (5, 30, 5)     int range with step
-        "0.1,2.0,float" -> (0.1, 2.0, "float")  float range
-        "0.1,2.0,0.1,float" -> (0.1, 2.0, 0.1, "float")  float range with step
-        "a,b,c"         -> ["a", "b", "c"]  categorical (fallback)
-
-    If *force_float* is True, integer-like inputs are promoted to float range.
+    Grammar (N-10, user decision 2026-12-21; the page caption's meaning):
+        "lo,hi"               range (int if both are ints, else float)
+        "lo,hi,float"         float range
+        "lo,hi,step=S"        stepped range (add ",float" for a float range)
+        "v" or "v1,v2,v3..."  discrete choices (categorical), never low/high/step
     """
     parts = [p.strip() for p in raw.split(",") if p.strip()]
     if not parts:
-        return [0]
-
-    # Check for explicit "float" marker
-    if parts[-1].lower() == "float":
-        nums = parts[:-1]
+        raise ValueError("empty parameter spec")
+    is_float = parts[-1].lower() == "float"
+    if is_float:
+        parts = parts[:-1]
+    step = None
+    if parts and parts[-1].lower().startswith("step="):
         try:
-            float_vals = [float(v) for v in nums]
-            return tuple(float_vals) + ("float",)
-        except ValueError:
-            pass
+            step = float(parts[-1].split("=", 1)[1])
+        except ValueError as exc:
+            raise ValueError(f"{raw!r}: step must be a number") from exc
+        parts = parts[:-1]
+    if any(p.lower().startswith("step=") or p.lower() == "float" for p in parts):
+        raise ValueError(f"{raw!r}: 'step=' and 'float' go at the end: lo,hi,step=S[,float]")
+    if (is_float or step is not None) and len(parts) != 2:
+        raise ValueError(f"{raw!r}: 'float' and 'step=' need exactly two bounds lo,hi")
+    return parts, step, is_float
 
-    # force_float: treat everything as float range
-    if force_float:
-        try:
-            float_vals = [float(v) for v in parts]
-            return tuple(float_vals) + ("float",)
-        except ValueError:
-            pass
 
-    # Try integer tuple
+def _num(v: str):
+    f = float(v)
+    if not math.isfinite(f):
+        raise ValueError(f"{v!r} is not a finite number")
+    return int(f) if v.lstrip("+-").isdigit() else f
+
+
+def _check_step(raw: str, lo: float, hi: float, step: float | None) -> None:
+    """A step must be finite, > 0 and divide hi - lo exactly (Optuna would
+    otherwise silently lower the upper bound)."""
+    if step is None:
+        return
+    if not math.isfinite(step) or step <= 0:
+        raise ValueError(f"{raw!r}: step must be a positive finite number")
+    n = (hi - lo) / step
+    if n < 1 or abs(n - round(n)) > 1e-9 * max(1.0, abs(n)):
+        raise ValueError(f"{raw!r}: step {step:g} must divide hi - lo = {hi - lo:g}")
+
+
+def _check_choices(raw: str, choices: list) -> list:
+    if len(set(choices)) != len(choices):
+        raise ValueError(f"{raw!r}: duplicate choices (they would skew sampling)")
+    return choices
+
+
+def _pct_spec(raw: str):
+    """Stop-loss / take-profit spec in percent -> optimizer space in fractions.
+
+    Same grammar as ``_parse_param_spec`` (always float): "lo,hi" ->
+    (lo/100, hi/100, "float"); "lo,hi,step=S" -> (lo/100, hi/100, S/100,
+    "float"); one or 3+ values -> [v/100, ...] (one value = one fixed
+    choice). An int range of fractions
+    such as (0.01, 0.1) sampled only 0 (B10a review). Values must be finite
+    and > 0, lo < hi, the step must divide hi - lo, choices must be
+    distinct; anything else raises ValueError.
+    """
+    parts, step, _ = _split_spec(raw)
     try:
-        int_vals = [int(v) for v in parts]
-        if len(int_vals) == 2:
-            return tuple(int_vals)
-        if len(int_vals) == 3:
-            return tuple(int_vals)
-        # More than 3 => categorical choices
-        return int_vals
-    except ValueError:
-        pass
+        vals = [float(_num(p)) for p in parts]
+    except ValueError as exc:
+        raise ValueError(f"{raw!r}: values must be finite numbers (percent)") from exc
+    if any(v <= 0 for v in vals):
+        raise ValueError(f"{raw!r}: percentages must be positive")
+    if len(vals) == 2:
+        if vals[0] >= vals[1]:
+            raise ValueError(f"{raw!r}: a range needs lo < hi")
+        _check_step(raw, vals[0], vals[1], step)
+        return (vals[0] / 100.0, vals[1] / 100.0) + (
+            (step / 100.0,) if step is not None else ()) + ("float",)
+    return [v / 100.0 for v in _check_choices(raw, vals)]   # one value = one choice
 
-    # Try float tuple (values contain decimals)
+
+def _parse_param_spec(raw: str, *, force_float: bool = False):
+    """Parse a parameter spec string into a param_space value.
+
+    Grammar: see ``_split_spec``. Ranges -> (lo, hi[, step]) for ints or
+    (lo, hi[, step], "float"); choices -> [v, ...]. *force_float* (the page's
+    float checkbox) makes ranges float ranges and numeric choices floats.
+    Invalid specs raise ValueError (no silent fallback).
+    """
+    parts, step, is_float = _split_spec(raw)
     try:
-        float_vals = [float(v) for v in parts]
-        if len(float_vals) == 2:
-            return tuple(float_vals) + ("float",)
-        if len(float_vals) == 3:
-            return tuple(float_vals) + ("float",)
-        return float_vals
+        nums = [_num(p) for p in parts]
     except ValueError:
-        pass
-
-    # Fallback: categorical strings
-    return parts
+        nums = None
+    if len(parts) == 2 and (nums is not None):
+        lo, hi = nums
+        if lo >= hi:
+            raise ValueError(f"{raw!r}: a range needs lo < hi")
+        _check_step(raw, lo, hi, step)
+        as_float = is_float or force_float or any(isinstance(v, float) for v in nums) or (
+            step is not None and not float(step).is_integer())
+        if as_float:
+            return (float(lo), float(hi)) + (
+                (float(step),) if step is not None else ()) + ("float",)
+        return (lo, hi) + ((int(step),) if step is not None else ())
+    if is_float or step is not None:
+        raise ValueError(f"{raw!r}: 'float' and 'step=' need numeric bounds")
+    if nums is None:
+        if any(p.lower() in ("nan", "inf", "+inf", "-inf", "infinity") for p in parts):
+            raise ValueError(f"{raw!r}: values must be finite numbers")
+        return _check_choices(raw, parts)              # string choices
+    return _check_choices(raw, [float(v) for v in nums] if force_float else nums)

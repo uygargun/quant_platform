@@ -523,107 +523,428 @@ class TestBackwardCompat:
 # ------------------------------------------------------------------ #
 
 class TestKellyCriterion:
+    """Changed for B-09 (user decision 2026-12-20): Kelly is estimated from
+    the strategy's UNSCALED returns, r_t = pre-Kelly weight_{t-1} x asset
+    close-to-close return_t, not from its own (Kelly-scaled) equity. The
+    estimate is precomputed in prepare() from the signal series, so these
+    tests prepare with signals instead of passing an equity curve; the
+    equity_curve argument of adjust() is no longer used by Kelly."""
 
-    def _equity_curve(self, n, start=10000.0, daily_ret=0.001, seed=42):
-        """Generate a synthetic equity curve."""
-        np.random.seed(seed)
-        rets = np.random.normal(daily_ret, 0.01, n)
-        return start * np.cumprod(1 + rets)
+    def _prep(self, rm, closes, signals=1.0):
+        idx = pd.date_range("2024-01-01", periods=len(closes))
+        rm.prepare(closes, idx, signals=np.broadcast_to(signals, len(closes)).astype(float))
+        return rm
 
     def test_kelly_disabled(self):
         """kelly_fraction=0 → signal unchanged."""
         rm = RiskManager(kelly_fraction=0.0)
-        closes = _trending_prices(100)
-        rm.prepare(closes, pd.date_range("2024-01-01", periods=100))
-        eq = self._equity_curve(100)
-        w = rm.adjust(50, 0.8, eq[50], max(eq[:51]), equity_curve=eq[:51])
-        assert w == pytest.approx(0.8)
+        rm.prepare(_trending_prices(100), pd.date_range("2024-01-01", periods=100))
+        assert rm.adjust(50, 0.8, 10_000, 10_000) == pytest.approx(0.8)
 
-    def test_kelly_no_equity_curve(self):
-        """If equity_curve is None, Kelly is skipped."""
+    def test_kelly_without_signals_raises(self):
+        """Was: equity_curve None skipped Kelly silently. Now Kelly needs the
+        signal series and refuses to run without it (no silent fallback)."""
         rm = RiskManager(kelly_fraction=0.5, kelly_lookback=20)
-        closes = _trending_prices(100)
-        rm.prepare(closes, pd.date_range("2024-01-01", periods=100))
-        eq = self._equity_curve(100)
-        w = rm.adjust(50, 0.8, eq[50], max(eq[:51]), equity_curve=None)
-        assert w == pytest.approx(0.8)
+        rm.prepare(_trending_prices(100), pd.date_range("2024-01-01", periods=100))
+        with pytest.raises(ValueError, match="signals"):
+            rm.adjust(50, 0.8, 10_000, 10_000)
 
     def test_kelly_insufficient_data(self):
-        """Fewer bars than lookback → scale = 1.0, signal unchanged."""
-        rm = RiskManager(kelly_fraction=1.0, kelly_lookback=200)
-        closes = _trending_prices(100)
-        rm.prepare(closes, pd.date_range("2024-01-01", periods=100))
-        eq = self._equity_curve(100)
-        # bar=50 < lookback=200 → fallback to 1.0
-        w = rm.adjust(50, 0.8, eq[50], max(eq[:51]), equity_curve=eq[:51])
-        assert w == pytest.approx(0.8)
+        """Fewer bars than lookback → scale = 1.0 (warm-up, user decision)."""
+        rm = self._prep(RiskManager(kelly_fraction=1.0, kelly_lookback=200), _trending_prices(100))
+        assert rm.adjust(50, 0.8, 10_000, 10_000) == pytest.approx(0.8)
 
     def test_kelly_positive_returns_scales(self):
-        """Positive mean returns should produce a scale > 0."""
-        rm = RiskManager(kelly_fraction=1.0, kelly_lookback=50)
-        closes = _trending_prices(200, daily_ret=0.002)
-        rm.prepare(closes, pd.date_range("2024-01-01", periods=200))
-        eq = self._equity_curve(200, daily_ret=0.002)
-        w = rm.adjust(100, 1.0, eq[100], max(eq[:101]), equity_curve=eq[:101])
-        # With positive returns, Kelly should scale the signal
-        assert w > 0.0
+        rm = self._prep(RiskManager(kelly_fraction=1.0, kelly_lookback=50),
+                        _trending_prices(200, daily_ret=0.002))
+        assert rm.adjust(100, 1.0, 10_000, 10_000) > 0.0
 
     def test_kelly_half_vs_full(self):
-        """Half-Kelly produces exactly half the raw scaling of full Kelly."""
-        # Test _kelly_scale directly to avoid position clamp interference
+        """Half-Kelly is exactly half of full Kelly below the 2.0 cap (bar
+        chosen so 0 < full < 2: asserted, not skipped)."""
         np.random.seed(42)
-        # Use very noisy returns so f* stays moderate (below cap / fraction)
-        eq = 10000.0 * np.cumprod(1 + np.random.normal(0.00005, 0.03, 300))
-
-        rm_full = RiskManager(kelly_fraction=1.0, kelly_lookback=50)
-        scale_full = rm_full._kelly_scale(eq[:201], 200)
-
-        rm_half = RiskManager(kelly_fraction=0.5, kelly_lookback=50)
-        scale_half = rm_half._kelly_scale(eq[:201], 200)
-
-        # half-Kelly should be exactly half of full Kelly (before cap)
-        if scale_full < 2.0:
-            assert scale_half == pytest.approx(scale_full / 2.0, rel=1e-6)
+        closes = 100 * np.cumprod(1 + np.random.normal(0.0005, 0.03, 300))
+        full_k = self._prep(RiskManager(kelly_fraction=1.0, kelly_lookback=50), closes)._kelly
+        half_k = self._prep(RiskManager(kelly_fraction=0.5, kelly_lookback=50), closes)._kelly
+        bars = [t for t in range(50, 300) if 0 < full_k[t] < 2.0]
+        assert bars, "no bar with 0 < full Kelly < 2"
+        for t in bars:
+            assert half_k[t] == pytest.approx(full_k[t] / 2.0, rel=1e-12)
 
     def test_kelly_cap_at_2(self):
-        """Kelly scale is capped at 2.0."""
-        rm = RiskManager(kelly_fraction=1.0, kelly_lookback=20)
-        # Create an equity curve with very high Sharpe (high mean, low var)
-        eq = 10000.0 + np.arange(100) * 10.0  # perfectly linear upward
-        # Add tiny noise so var > 0
-        eq = eq + np.random.RandomState(42).randn(100) * 0.001
-        closes = _trending_prices(100)
-        rm.prepare(closes, pd.date_range("2024-01-01", periods=100))
-        w = rm.adjust(50, 1.0, eq[50], max(eq[:51]), equity_curve=eq[:51])
-        # Capped at 2.0, so weight should be <= 2.0
-        assert w <= 2.0 + 1e-10
+        closes = 100.0 + np.arange(100) * 1.0 + np.random.RandomState(42).randn(100) * 1e-4
+        rm = self._prep(RiskManager(kelly_fraction=1.0, kelly_lookback=20,
+                                    max_position_weight=10.0), closes)
+        assert rm.adjust(50, 1.0, 10_000, 10_000) == pytest.approx(2.0)
 
     def test_kelly_integration_backtest(self):
-        """Kelly-enabled backtest should complete without errors."""
         closes = _trending_prices(300, daily_ret=0.001)
         df = _make_ohlcv(closes)
-        sigs = np.full(300, 0.5)
-        signals = _make_signals(sigs, df.index)
-
-        rm = RiskManager(
-            kelly_fraction=0.5, kelly_lookback=50,
-            max_position_weight=2.0, max_leverage=3.0,
-        )
-        cfg = BacktestConfig(cost_model=ZeroCost(), risk_manager=rm)
-        result = Backtester(cfg).run(df, signals)
-        assert len(result.equity_curve) == 300
-        assert result.equity_curve.iloc[-1] > 0
+        rm = RiskManager(kelly_fraction=0.5, kelly_lookback=50,
+                         max_position_weight=2.0, max_leverage=3.0)
+        result = Backtester(BacktestConfig(cost_model=ZeroCost(), risk_manager=rm)).run(
+            df, _make_signals(np.full(300, 0.5), df.index))
+        assert len(result.equity_curve) == 300 and result.equity_curve.iloc[-1] > 0
 
     def test_kelly_multi_asset(self):
-        """Kelly with adjust_multi should complete without errors."""
         rm = RiskManager(kelly_fraction=0.5, kelly_lookback=20)
-        eq = self._equity_curve(100)
-        closes_a = _trending_prices(100, seed=1)
-        closes_b = _trending_prices(100, seed=2)
         idx = pd.date_range("2024-01-01", periods=100)
-        rm.prepare_multi({"a": closes_a, "b": closes_b}, idx)
-        raw = {"a": 0.6, "b": 0.4}
-        adj = rm.adjust_multi(50, raw, eq[50], max(eq[:51]),
-                              equity_curve=eq[:51])
-        assert "a" in adj and "b" in adj
-        assert all(isinstance(v, float) for v in adj.values())
+        rm.prepare_multi({"a": _trending_prices(100, seed=1), "b": _trending_prices(100, seed=2)},
+                         idx, signals={"a": np.full(100, 0.6), "b": np.full(100, 0.4)})
+        adj = rm.adjust_multi(50, {"a": 0.6, "b": 0.4}, 10_000, 10_000)
+        assert set(adj) == {"a", "b"} and all(isinstance(v, float) for v in adj.values())
+
+
+# ── B-06: the risk manager must honour cfg.periods_per_year ──────────
+
+def _vol_case(n=120):
+    idx = pd.date_range("2025-01-01", periods=n, freq="D", tz="UTC")
+    c = 100 * np.cumprod(1 + np.random.default_rng(1).normal(0, 0.03, n))
+    px = pd.DataFrame({"open": c, "high": c * 1.01, "low": c * 0.99, "close": c,
+                       "volume": 1e3}, index=idx)
+    return px, pd.DataFrame({"signal": 1.0}, index=idx)
+
+
+@pytest.mark.parametrize("cfg_kw", [{}, {"close_on_end": True}], ids=["numba", "python"])
+def test_vol_target_uses_configured_periods(cfg_kw, monkeypatch):
+    """B-06. With periods_per_year=100 configured, annualized vol must use
+    sqrt(100); before the fix prepare() always used infer_periods(index)."""
+    px, sig = _vol_case()
+    seen = _spy_prepared_periods(monkeypatch, "prepare")
+    Backtester(BacktestConfig(cost_model=ZeroCost(), risk_manager=RiskManager(vol_target=0.15),
+                              periods_per_year=100, **cfg_kw)).run(px, sig)
+    assert seen == [100]
+
+
+def test_vol_target_uses_configured_periods_multi(monkeypatch):
+    px, sig = _vol_case()
+    seen = _spy_prepared_periods(monkeypatch, "prepare_multi")
+    Backtester(BacktestConfig(cost_model=ZeroCost(), risk_manager=RiskManager(vol_target=0.15),
+                              periods_per_year=100)).run_multi(
+        {"A": px, "B": px}, {"A": sig, "B": sig})
+    assert seen == [100]
+
+
+def _spy_prepared_periods(monkeypatch, method):
+    """Record _periods_per_year after each RiskManager.prepare* call. The
+    backtester prepares a per-run copy (F-01), so the caller's object is not
+    inspected."""
+    seen = []
+    original = getattr(RiskManager, method)
+
+    def spy(self, *args, **kwargs):
+        original(self, *args, **kwargs)
+        seen.append(self._periods_per_year)
+
+    monkeypatch.setattr(RiskManager, method, spy)
+    return seen
+
+
+def test_vol_target_scales_with_sqrt_periods():
+    """Vol scalar = target / (rolling std * sqrt(P)), so after the warm-up
+    (scalar 1.0) and below the _MAX_VOL_SCALE cap, scalars at P=400 are
+    exactly half those at P=100."""
+    from engine.risk import _MAX_VOL_SCALE
+
+    px, sig = _vol_case()
+    out = {}
+    for p in (100, 400):
+        rm = RiskManager(vol_target=0.15)
+        rm.prepare(px["close"].values, px.index, p)
+        out[p] = rm._vol_scalars
+    ok = (np.arange(len(px)) >= rm.vol_lookback) & (out[100] < _MAX_VOL_SCALE)
+    assert ok.sum() > 50
+    np.testing.assert_allclose(out[400][ok], out[100][ok] / 2, rtol=1e-12)
+
+
+@pytest.mark.parametrize("cfg_kw", [{}, {"close_on_end": True}], ids=["numba", "python"])
+def test_run_sizes_with_scalars_prepared_at_configured_periods(cfg_kw, monkeypatch):
+    """B-06 end to end (F-01 review): the vol scalars the run sizes with are
+    those of RiskManager.prepare(closes, index, P) at the configured P, so
+    they halve from P=100 to P=400 below the cap. Python path: the weights
+    adjust() returns for a constant signal of 1.0 are clip(scalar, +-cap)
+    (no Kelly, no drawdown control). Numba path: the scalar array handed to
+    the kernel."""
+    import engine.backtest as bt
+    from engine.risk import _MAX_VOL_SCALE
+
+    px, sig = _vol_case()
+    numba = not cfg_kw
+    used = {}
+    for p in (100, 400):
+        seen = []
+        if numba:
+            def spy(rm, c, n, real=bt._prepare_risk_arrays, seen=seen):
+                seen.append(real(rm, c, n))
+                return seen[-1]
+            monkeypatch.setattr(bt, "_prepare_risk_arrays", spy)
+        else:
+            def spy(self, bar, w, *a, real=RiskManager.adjust, seen=seen, **k):
+                seen.append((bar, real(self, bar, w, *a, **k)))
+                return seen[-1][1]
+            monkeypatch.setattr(RiskManager, "adjust", spy)
+        Backtester(BacktestConfig(cost_model=ZeroCost(), risk_manager=RiskManager(
+            vol_target=0.15, max_position_weight=10.0, max_leverage=10.0),
+            periods_per_year=p, **cfg_kw)).run(px, sig)
+        monkeypatch.undo()
+
+        direct = RiskManager(vol_target=0.15)
+        direct.prepare(px["close"].values, px.index, p)
+        if numba:
+            # The strategy run's call; the B-07 benchmark run has no risk manager.
+            seen = [s for s in seen if s[0]]
+            assert len(seen) == 1 and seen[0][2]  # has_vol_target
+            np.testing.assert_array_equal(seen[0][1], direct._vol_scalars)
+            used[p] = seen[0][1]
+        else:
+            bars = np.array([b for b, _ in seen])
+            weights = np.array([w for _, w in seen])
+            np.testing.assert_array_equal(weights, np.clip(direct._vol_scalars[bars], -10, 10))
+            used[p] = np.full(len(px), np.nan)
+            used[p][bars] = weights
+    ok = ((np.arange(len(px)) >= 20) & (used[100] < _MAX_VOL_SCALE)
+          & np.isfinite(used[100]) & np.isfinite(used[400]))
+    assert ok.sum() > 50
+    np.testing.assert_allclose(used[400][ok], used[100][ok] / 2, rtol=1e-12)
+
+
+# ── A-12: caps are hard limits; Kelly is applied before them ─────────
+
+def _kelly2_closes():
+    """Noisy positive drift: with signal 1 the unscaled returns are the asset
+    returns, Kelly f* = mean/var ~ 0.002/0.003^2 = 222 >> 2, so the scale is
+    capped at 2.0 (checked below). (B-09: was an equity curve.)"""
+    return 100 * np.cumprod(np.r_[1.0, 1.002 + np.random.default_rng(0).normal(0, 0.003, 60)])
+
+
+def _kelly2(rm, assets=None):
+    c = _kelly2_closes()
+    idx = pd.date_range("2020-01-01", periods=len(c), freq="D", tz="UTC")
+    if assets is None:
+        rm.prepare(c, idx, signals=np.ones(len(c)))
+    else:
+        rm.prepare_multi({a: c for a in assets}, idx,
+                         signals={a: np.ones(len(c)) for a in assets})
+    return rm
+
+
+class TestKellyBeforeCaps:
+    """User decision 2026-12-19. Order: vol target -> (vol balance) -> Kelly ->
+    position clamp -> leverage cap -> drawdown scale. Before the fix Kelly came
+    last, so adjust(raw 1, cap 1) returned 2.0 and adjust_multi gross 2.0 with
+    max_leverage 1."""
+
+    def test_kelly_cannot_exceed_position_cap(self):
+        rm = _kelly2(RiskManager(max_position_weight=1.0, kelly_fraction=1.0, kelly_lookback=20))
+        assert rm._kelly[60] == 2.0
+        assert rm.adjust(60, 1.0, 10_000, 10_000) == 1.0
+        assert rm.adjust(60, 0.3, 10_000, 10_000) == pytest.approx(0.6)
+
+    def test_kelly_cannot_exceed_leverage_cap(self):
+        rm = _kelly2(RiskManager(max_position_weight=1.0, max_leverage=1.0,
+                                 kelly_fraction=1.0, kelly_lookback=20), assets=["A", "B"])
+        w = rm.adjust_multi(60, {"A": 1.0, "B": 1.0}, 10_000, 10_000)
+        assert sum(abs(v) for v in w.values()) == pytest.approx(1.0)
+
+    def test_drawdown_stays_the_final_gate(self):
+        """raw 1, cap 1, Kelly 2, 20% drawdown with dd_thresholds [(0.2, 0.5)]:
+        min(1*2, 1) * 0.5 = 0.5 (re-clamping after Kelly would give 1.0)."""
+        kw = dict(max_position_weight=1.0, dd_thresholds=[(0.2, 0.5)],
+                  kelly_fraction=1.0, kelly_lookback=20)
+        rm = _kelly2(RiskManager(**kw))
+        assert rm.adjust(60, 1.0, 8000.0, 10000.0) == pytest.approx(0.5)
+        rm = _kelly2(RiskManager(**kw), assets=["A"])
+        w = rm.adjust_multi(60, {"A": 1.0}, 8000.0, 10000.0)
+        assert w["A"] == pytest.approx(0.5)
+
+    @pytest.mark.parametrize("seed", range(5))
+    def test_caps_hold_for_any_inputs(self, seed):
+        """Property: |adjust| <= max_position_weight and sum|adjust_multi| <=
+        max_leverage for random weights, curves and settings."""
+        rng = np.random.default_rng(seed)
+        eq = 10000 * np.cumprod(np.r_[1.0, 1 + rng.normal(0.002, 0.004, 80)])  # equity levels
+        cap, lev = rng.uniform(0.2, 1.0), rng.uniform(0.3, 1.5)
+        rm = RiskManager(max_position_weight=cap, max_leverage=lev, vol_target=0.15,
+                         vol_balance=True, dd_thresholds=[(0.1, 0.7), (0.3, 0.2)],
+                         kelly_fraction=rng.uniform(0.3, 1.0), kelly_lookback=20)
+        closes = 100 * np.cumprod(1 + rng.normal(0, 0.02, 81))
+        idx = pd.date_range("2020-01-01", periods=81, freq="D", tz="UTC")
+        rm.prepare_multi({f"x{j}": closes * (j + 1) for j in range(4)}, idx,
+                         signals={f"x{j}": rng.uniform(-1, 1, 81) for j in range(4)})
+        for _ in range(50):
+            raw = {f"x{j}": float(rng.uniform(-3, 3)) for j in range(4)}
+            peak = eq[80] * rng.uniform(1.0, 1.5)          # drawdown 0..33%
+            w = rm.adjust_multi(80, raw, eq[80], peak)
+            w_no_dd = rm.adjust_multi(80, raw, peak, peak)
+            assert all(abs(v) <= cap + 1e-12 for v in w.values())
+            assert sum(abs(v) for v in w.values()) <= lev + 1e-12
+            # drawdown control only reduces and never flips a sign
+            assert all(abs(w[k]) <= abs(w_no_dd[k]) + 1e-12 and w[k] * w_no_dd[k] >= 0
+                       for k in w)
+        rm1 = RiskManager(max_position_weight=cap, vol_target=0.15,
+                          dd_thresholds=[(0.1, 0.7), (0.3, 0.2)], kelly_fraction=0.5,
+                          kelly_lookback=20)
+        rm1.prepare(closes, idx, signals=rng.uniform(-1, 1, 81))
+        for _ in range(20):
+            x = float(rng.uniform(-3, 3))
+            assert abs(rm1.adjust(80, x, eq[80], eq[80] * rng.uniform(1.0, 1.5))) <= cap + 1e-12
+
+
+# ── Batch B5: B-08 (vol-target modes), B-09 (unscaled Kelly) ──────────
+
+def _two_assets(n=300, rho=0.9, vol=0.20, seed=0):
+    rng = np.random.default_rng(seed)
+    L = np.linalg.cholesky([[1, rho], [rho, 1]])
+    r = (rng.normal(size=(n, 2)) @ L.T) * vol / np.sqrt(252)
+    closes = {k: 100 * np.cumprod(1 + r[:, j]) for j, k in enumerate("AB")}
+    return closes, pd.date_range("2020-01-01", periods=n, freq="D", tz="UTC")
+
+
+def _rets(c):
+    return np.r_[0.0, np.diff(c) / c[:-1]]
+
+
+class TestVolTargetModes:
+    """B-08 (user decisions 2026-12-20). asset mode = existing per-asset
+    scalar target / sigma_asset. portfolio mode: scale = min(target /
+    sqrt(w' Sigma_t w * P), 5) on the whole weight vector, Sigma_t the
+    covariance of returns over the vol_lookback bars ending at t (ddof 1);
+    single asset: w^2 sigma^2."""
+
+    def test_invalid_mode_raises(self):
+        with pytest.raises(ValueError, match="vol_target_mode"):
+            RiskManager(vol_target=0.1, vol_target_mode="bogus")
+
+    def test_portfolio_multi_matches_covariance_oracle(self):
+        closes, idx = _two_assets()
+        rm = RiskManager(vol_target=0.10, vol_lookback=60, vol_target_mode="portfolio",
+                         max_position_weight=10, max_leverage=10)
+        rm.prepare_multi(closes, idx, periods_per_year=252)
+        t, w = 200, np.array([1.0, 0.5])
+        R = np.column_stack([_rets(closes["A"]), _rets(closes["B"])])[t - 59:t + 1]
+        sigma_p = np.sqrt(w @ np.cov(R, rowvar=False, ddof=1) @ w * 252)
+        k = min(0.10 / sigma_p, 5.0)
+        out = rm.adjust_multi(t, {"A": 1.0, "B": 0.5}, 10_000, 10_000)
+        assert out["A"] == pytest.approx(k * 1.0, rel=1e-10)
+        assert out["B"] == pytest.approx(k * 0.5, rel=1e-10)
+
+    def test_portfolio_single_asset_is_sign_times_target_over_sigma(self):
+        """w^2 sigma^2: |w| cancels, so 0.3 and 0.9 both size to target/sigma."""
+        closes, idx = _two_assets()
+        c = closes["A"]
+        rm = RiskManager(vol_target=0.10, vol_lookback=60, vol_target_mode="portfolio",
+                         max_position_weight=10)
+        rm.prepare(c, idx, periods_per_year=252)
+        sigma = np.std(_rets(c)[141:201], ddof=1) * np.sqrt(252)
+        for w in (0.3, 0.9, -0.5):
+            assert rm.adjust(200, w, 10_000, 10_000) == pytest.approx(np.sign(w) * 0.10 / sigma,
+                                                                      rel=1e-10)
+
+    def test_asset_mode_unchanged(self):
+        closes, idx = _two_assets()
+        a = RiskManager(vol_target=0.10, vol_lookback=60)
+        b = RiskManager(vol_target=0.10, vol_lookback=60, vol_target_mode="asset")
+        a.prepare(closes["A"], idx, 252)
+        b.prepare(closes["A"], idx, 252)
+        np.testing.assert_array_equal(a._vol_scalars, b._vol_scalars)
+
+    @pytest.mark.slow
+    def test_portfolio_mode_hits_the_target_where_asset_mode_misses(self):
+        """rho 0.9, signal 1 each, 20% vol assets, target 10%: asset mode gives
+        ~ 1 * 0.1 * sqrt(2 + 1.8) = 0.195; portfolio mode ~ 0.10."""
+        closes, idx = _two_assets(n=3000, seed=4)
+        def frame(c):
+            o = np.r_[100, c[:-1]]
+            return pd.DataFrame({"open": o, "high": np.maximum(o, c), "low": np.minimum(o, c),
+                                 "close": c, "volume": 1e6}, index=idx)
+        df = {k: frame(c) for k, c in closes.items()}
+        sig = {k: pd.DataFrame({"signal": 1.0}, index=idx) for k in df}
+        vols = {}
+        for mode in ("asset", "portfolio"):
+            rm = RiskManager(vol_target=0.10, vol_lookback=60, vol_target_mode=mode,
+                             max_position_weight=10, max_leverage=10)
+            r = Backtester(BacktestConfig(cost_model=ZeroCost(), periods_per_year=252,
+                                          rebalance_band=0.0, risk_manager=rm)).run_multi(df, sig)
+            vols[mode] = r.equity_curve.pct_change().iloc[100:].std() * np.sqrt(252)
+        assert vols["asset"] == pytest.approx(0.195, rel=0.15)
+        assert vols["portfolio"] == pytest.approx(0.10, rel=0.15)
+
+
+class TestUnscaledKelly:
+    """B-09 (user decisions 2026-12-20). r_t = w_pre[t-1] * ret_t (close to
+    close, before costs), w_pre = signal x vol scalars (the pre-Kelly
+    weight). Kelly at bar t from r over (t-lookback, t]: fraction * mean /
+    var (ddof 1), clipped to [0, 2]; t < lookback -> 1.0; var = 0 -> 2.0 if
+    mean > 0 else 0."""
+
+    def test_matches_unscaled_oracle(self):
+        closes, idx = _two_assets(rho=0.0)
+        c = closes["A"]
+        sig = np.round(np.random.default_rng(5).uniform(-1, 1, len(c)), 2)
+        rm = RiskManager(kelly_fraction=0.5, kelly_lookback=40, max_position_weight=10)
+        rm.prepare(c, idx, signals=sig)
+        r = np.r_[0.0, sig[:-1] * _rets(c)[1:]]
+        for t in (40, 100, 250):
+            win = r[t - 39:t + 1]
+            expected = float(np.clip(0.5 * win.mean() / win.var(ddof=1), 0.0, 2.0))
+            assert rm._kelly[t] == pytest.approx(expected, rel=1e-10)
+        assert (rm._kelly[:40] == 1.0).all()
+
+    def test_no_feedback_from_its_own_sizing(self):
+        """The estimate depends only on signals and prices: two runs whose
+        Kelly-scaled equity differs completely share the same scale series."""
+        closes, idx = _two_assets(rho=0.0)
+        c = closes["A"]
+        a = RiskManager(kelly_fraction=1.0, kelly_lookback=30)
+        b = RiskManager(kelly_fraction=1.0, kelly_lookback=30, max_position_weight=0.1)
+        for rm in (a, b):
+            rm.prepare(c, idx, signals=np.ones(len(c)))
+        np.testing.assert_array_equal(a._kelly, b._kelly)
+
+    @pytest.mark.parametrize("step, expected", [(1.0, 2.0), (-1.0, 0.0)])
+    def test_zero_variance_by_sign(self, step, expected):
+        """Constant returns (geometric prices), signal 1: var 0. Mean > 0 ->
+        2.0 (Kelly unbounded, capped); mean < 0 -> 0. Old: 1.0 (full size)."""
+        c = 100 * (1 + 0.01 * step) ** np.arange(80)
+        idx = pd.date_range("2020-01-01", periods=80, freq="D")
+        rm = RiskManager(kelly_fraction=0.5, kelly_lookback=20)
+        rm.prepare(c, idx, signals=np.ones(80))
+        assert rm._kelly[60] == expected
+
+    def test_flat_signal_gives_zero_not_full_size(self):
+        """Signal 0 throughout: unscaled returns are all 0 (mean 0, var 0) ->
+        0. Old feedback version returned 1.0 for a flat equity curve."""
+        closes, idx = _two_assets()
+        rm = RiskManager(kelly_fraction=0.5, kelly_lookback=20)
+        rm.prepare(closes["A"], idx, signals=np.zeros(len(idx)))
+        assert rm._kelly[100] == 0.0
+
+    def test_multi_uses_portfolio_unscaled_returns(self):
+        closes, idx = _two_assets(rho=0.3)
+        sig = {"A": np.full(len(idx), 0.7), "B": np.full(len(idx), -0.4)}
+        rm = RiskManager(kelly_fraction=1.0, kelly_lookback=50, max_position_weight=10,
+                         max_leverage=10)
+        rm.prepare_multi(closes, idx, signals=sig)
+        r = 0.7 * _rets(closes["A"]) - 0.4 * _rets(closes["B"])
+        win = r[151:201]
+        assert rm._kelly_multi[200] == pytest.approx(
+            float(np.clip(win.mean() / win.var(ddof=1), 0, 2)), rel=1e-10)
+
+
+@pytest.mark.parametrize("mode", ["asset", "portfolio"])
+def test_single_asset_pre_kelly_weight_includes_vol_scaling(mode):
+    """B-09: w_pre = signal x vol-target multiplier (asset: target/sigma;
+    portfolio: target/(|w| sigma)), so the unscaled return is
+    r_t = w_pre[t-1] * ret_t with that multiplier included."""
+    closes, idx = _two_assets(rho=0.0)
+    c = closes["A"]
+    sig = np.round(np.random.default_rng(9).uniform(-1, 1, len(c)), 2)
+    rm = RiskManager(vol_target=0.15, vol_lookback=20, vol_target_mode=mode,
+                     kelly_fraction=0.5, kelly_lookback=40, max_position_weight=10)
+    rm.prepare(c, idx, periods_per_year=252, signals=sig)
+    pre = np.array([rm._vol_scale_single(t, sig[t]) * sig[t] for t in range(len(c))])
+    assert not np.allclose(pre, sig)   # precondition: vol scaling is active
+    r = np.r_[0.0, pre[:-1] * _rets(c)[1:]]
+    win = r[161:201]
+    assert rm._kelly[200] == pytest.approx(
+        float(np.clip(0.5 * win.mean() / win.var(ddof=1), 0, 2)), rel=1e-10)

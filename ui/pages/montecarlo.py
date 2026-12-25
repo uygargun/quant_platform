@@ -38,7 +38,7 @@ def render(tab, ctx: dict) -> None:
             mc_ruin = st.number_input("Ruin Threshold (%)", value=50.0,
                                        min_value=1.0, max_value=99.0,
                                        step=5.0, key="mc_ruin",
-                                       help="Capital loss % to count as ruin")
+                                       help="Max drawdown from peak (%) counted as ruin")
         with mc5:
             mc_seed = st.number_input("Seed", value=42, min_value=0,
                                       key="mc_seed")
@@ -90,6 +90,9 @@ def render(tab, ctx: dict) -> None:
             mc_method_saved = get_state("mc_method_saved", "block")
 
             st.markdown("---")
+            st.caption("Conditional dispersion of the backtest's realized returns: no "
+                       "parameter or selection uncertainty, so not the risk of a deployed "
+                       "strategy. Prob of Ruin = max drawdown from peak beyond the threshold.")
 
             sc1, sc2, sc3, sc4 = st.columns(4)
             with sc1:

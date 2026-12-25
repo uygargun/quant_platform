@@ -7,20 +7,17 @@ from engine import Backtester
 from engine.approval import StrategyValidator
 from engine.regime import per_regime_metrics
 from models.institutional import TrialAccounting
-from services.config_builder import build_config
-from services.data_service import load_bundle
+from services._base import EngineService
 from storage.integration import auto_persist
+from storage.manifest import capture_data_identity
 from strategy import BaseStrategy
 
 from .requests import BacktestRequest
 from .responses import BacktestInternals, BacktestResponse
 
 
-class BacktestService:
+class BacktestService(EngineService):
     """Runs a single backtest.  CLI -> BacktestService -> Engine."""
-
-    def __init__(self, registry) -> None:
-        self._registry = registry
 
     # -- public API --
 
@@ -41,27 +38,9 @@ class BacktestService:
             (e.g. ``indicator_combo``) that should not live in the
             global registry.
         """
-        strategy_cls = self._registry.resolve(req.strategy_name, overrides=overrides)
-        cfg = build_config(
-            req.capital, req.commission, req.slippage,
-            position_mode=req.position_mode,
-            stop_loss_pct=req.stop_loss_pct,
-            take_profit_pct=req.take_profit_pct,
-            cost_model_type=req.cost_model_type,
-            cost_model_params=req.cost_model_params,
-            risk_manager_params=req.risk_manager_params,
-            risk_free_rate=req.risk_free_rate,
-            close_on_end=req.close_on_end,
-            compute_regimes=req.compute_regimes,
-            volume_limit=req.volume_limit,
-            periods_per_year=req.periods_per_year,
-        )
-
-        bundle = load_bundle(
-            req.data_path,
-            dataset_ref=req.dataset_ref,
-            research_mode=req.research_mode,
-        )
+        # Hash a plain-file source before it is loaded (N2).
+        data_identity_pre = capture_data_identity(req)
+        strategy_cls, cfg, bundle = self._prepare(req, overrides)
         df = bundle.data
         signals = strategy_cls(req.params)(df)
         result = Backtester(cfg).run(df, signals)
@@ -70,7 +49,8 @@ class BacktestService:
 
         # Regime breakdown
         regime_breakdown = None
-        rb = (per_regime_metrics(result.equity_curve, result.regimes)
+        rb = (per_regime_metrics(result.equity_curve, result.regimes,
+                                 periods=result.periods_per_year)
               if result.regimes is not None else {})
         if rb:
             regime_dict = {
@@ -96,8 +76,10 @@ class BacktestService:
             evidence = StrategyValidator.from_result(
                 result,
                 dataset_lineage_present=bundle.approval_eligible,
-                trial_accounting_present=not strict,
-                oos_validation_present=not strict,
+                # A-21: a single in-sample backtest has neither; research
+                # mode requires them (missing -> reject), otherwise unchecked.
+                trial_accounting_present=False if strict else None,
+                oos_validation_present=False if strict else None,
             )
             decision = validator.validate(evidence)
             validation = {
@@ -129,6 +111,9 @@ class BacktestService:
                 decision=decision,
             ),
         )
-        response.experiment_id = auto_persist(response)
+        response.experiment_id = auto_persist(
+            response, request=req, config=cfg, overrides_used=bool(overrides),
+            data_identity_pre=data_identity_pre,
+        )
         return response
 

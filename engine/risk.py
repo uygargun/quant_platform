@@ -28,6 +28,10 @@ _MAX_VOL_SCALE = 5.0  # cap vol-targeting scalar to prevent blow-up in dead mark
 class RiskManager:
     """Risk management layer that adjusts raw signals bar-by-bar.
 
+    The backtester calls ``prepare()``/``prepare_multi()`` and ``adjust*()``
+    on a per-run deep copy (F-01), so the instance held by ``BacktestConfig``
+    is never prepared and can be shared between runs and threads.
+
     Args:
         vol_target:          Annualized target vol (e.g. 0.15 for 15%).
                              None = disabled.
@@ -46,6 +50,20 @@ class RiskManager:
                              0 = disabled, 0.5 = half-Kelly (recommended),
                              1.0 = full Kelly.
         kelly_lookback:      Trailing bars for Kelly return estimation.
+        vol_target_mode:     "asset" (default): each asset scaled to the target
+                             by its own vol (scalar target / sigma_asset; hits
+                             the target only for |signal| = 1, and the
+                             max_position_weight clamp caps any scale-up).
+                             "portfolio" (B-08): the weight vector is scaled
+                             so sqrt(w' Sigma w * P) equals the target, Sigma
+                             the covariance of returns over vol_lookback bars
+                             (single asset: w^2 sigma^2, so the position's own
+                             vol hits the target whatever |signal| is).
+
+    Kelly (B-09): estimated from the strategy's unscaled returns, pre-Kelly
+    weight[t-1] x asset close-to-close return[t] (before costs), over the
+    last kelly_lookback bars; warm-up 1.0; zero variance -> 2.0 if the mean is
+    positive, else 0. prepare() must be given the signal series.
     """
 
     def __init__(
@@ -58,7 +76,11 @@ class RiskManager:
         vol_balance: bool = False,
         kelly_fraction: float = 0.0,
         kelly_lookback: int = 252,
+        vol_target_mode: str = "asset",
     ):
+        if vol_target_mode not in ("asset", "portfolio"):
+            raise ValueError(
+                f"vol_target_mode must be 'asset' or 'portfolio', got {vol_target_mode!r}")
         self.vol_target = vol_target
         self.vol_lookback = vol_lookback
         self.max_position_weight = max_position_weight
@@ -67,39 +89,84 @@ class RiskManager:
         self.vol_balance = vol_balance
         self.kelly_fraction = kelly_fraction
         self.kelly_lookback = max(kelly_lookback, 2)
+        self.vol_target_mode = vol_target_mode
 
         # Internal state — set by prepare() / prepare_multi()
         self._vol_scalars: np.ndarray | None = None
         self._vol_scalars_multi: dict[str, np.ndarray] | None = None
         self._vol_balance_scalars: dict[str, np.ndarray] | None = None
         self._periods_per_year: int = 252
+        self._port_sigma: np.ndarray | None = None   # portfolio mode, single (annualized)
+        self._port_cov: np.ndarray | None = None     # portfolio mode, multi (n, A, A) per period
+        self._assets: list[str] | None = None
+        self._kelly: np.ndarray | None = None        # per-bar Kelly scale, single
+        self._kelly_multi: np.ndarray | None = None  # per-bar Kelly scale, multi
 
     # ------------------------------------------------------------------ #
     #  Preparation (called once before the bar loop)                      #
     # ------------------------------------------------------------------ #
 
-    def prepare(self, closes: np.ndarray, index: pd.Index):
-        """Pre-compute rolling vol scalars for single-asset mode."""
-        self._periods_per_year = infer_periods(index)
+    @property
+    def _portfolio_mode(self) -> bool:
+        return self.vol_target is not None and self.vol_target_mode == "portfolio"
+
+    def prepare(self, closes: np.ndarray, index: pd.Index, periods_per_year: int = 0,
+                signals: np.ndarray | None = None):
+        """Pre-compute rolling vol scalars (and Kelly scales) for one asset.
+
+        periods_per_year > 0 (BacktestConfig.periods_per_year) overrides the
+        inferred annualization factor (B-06). ``signals`` (the raw signal
+        series) is required when Kelly is enabled (B-09).
+        """
+        self._periods_per_year = periods_per_year if periods_per_year > 0 else infer_periods(index)
+        closes = np.asarray(closes, dtype=np.float64)
         if self.vol_target is not None:
-            self._vol_scalars = self._compute_vol_scalars(closes)
+            if self._portfolio_mode:
+                self._port_sigma = self._rolling_sigma(_returns(closes))
+            else:
+                self._vol_scalars = self._compute_vol_scalars(closes)
+        if self.kelly_fraction > 0 and signals is not None:
+            sig = np.asarray(signals, dtype=np.float64)
+            pre = np.array([self._vol_scale_single(t, sig[t]) * sig[t] for t in range(len(sig))])
+            r = np.zeros(len(sig))
+            r[1:] = pre[:-1] * _returns(closes)[1:]
+            self._kelly = self._kelly_series(r)
 
     def prepare_multi(
         self, closes_dict: dict[str, np.ndarray], index: pd.Index,
+        periods_per_year: int = 0, signals: dict[str, np.ndarray] | None = None,
     ):
-        """Pre-compute rolling vol scalars for multi-asset mode."""
-        self._periods_per_year = infer_periods(index)
+        """Pre-compute rolling vol scalars (and Kelly scales) for multi-asset mode."""
+        self._periods_per_year = periods_per_year if periods_per_year > 0 else infer_periods(index)
+        self._assets = sorted(closes_dict)
 
         if self.vol_target is not None:
-            self._vol_scalars_multi = {
-                name: self._compute_vol_scalars(c)
-                for name, c in closes_dict.items()
-            }
+            if self._portfolio_mode:
+                rets = np.column_stack([_returns(np.asarray(closes_dict[a], float))
+                                        for a in self._assets])
+                self._port_cov = self._rolling_cov(rets)
+            else:
+                self._vol_scalars_multi = {
+                    name: self._compute_vol_scalars(c)
+                    for name, c in closes_dict.items()
+                }
 
         if self.vol_balance:
             self._vol_balance_scalars = self._compute_balance_scalars(
                 closes_dict,
             )
+
+        if self.kelly_fraction > 0 and signals is not None:
+            n = len(index)
+            rets = {a: _returns(np.asarray(closes_dict[a], float)) for a in self._assets}
+            r = np.zeros(n)
+            prev = None
+            for t in range(n):
+                w = self._pre_kelly_multi(t, {a: float(signals[a][t]) for a in self._assets})
+                if prev is not None:
+                    r[t] = sum(prev[a] * rets[a][t] for a in self._assets)
+                prev = w
+            self._kelly_multi = self._kelly_series(r)
 
     # ------------------------------------------------------------------ #
     #  Per-bar adjustment                                                 #
@@ -115,29 +182,24 @@ class RiskManager:
     ) -> float:
         """Adjust a single raw signal weight for risk controls.
 
-        Order: vol target → position clamp → drawdown control → Kelly.
-
-        Parameters
-        ----------
-        equity_curve : np.ndarray | None
-            Full equity curve up to current bar (inclusive).
-            Required for Kelly criterion; ignored if Kelly is disabled.
+        Order: vol target → Kelly → position clamp → drawdown control.
+        max_position_weight is a hard limit on the result (A-12): Kelly sizes
+        up only to the cap, and drawdown control (which only reduces) is last.
+        ``equity_curve`` is accepted for compatibility and no longer used:
+        Kelly is estimated from unscaled returns (B-09).
         """
-        w = raw_weight
+        # 1. Volatility targeting (asset or portfolio mode, B-08)
+        w = raw_weight * self._vol_scale_single(bar, raw_weight)
 
-        # 1. Volatility targeting
-        if self._vol_scalars is not None:
-            w *= self._vol_scalars[bar]
+        # 2. Kelly criterion (before the caps, A-12)
+        if self.kelly_fraction > 0:
+            w *= self._kelly_at(self._kelly, bar)
 
-        # 2. Position constraint
+        # 3. Position constraint (hard limit)
         w = np.clip(w, -self.max_position_weight, self.max_position_weight)
 
-        # 3. Drawdown control
+        # 4. Drawdown control
         w *= self._dd_scale(equity, peak_equity)
-
-        # 4. Kelly criterion
-        if self.kelly_fraction > 0 and equity_curve is not None:
-            w *= self._kelly_scale(equity_curve, bar)
 
         return float(w)
 
@@ -148,25 +210,33 @@ class RiskManager:
         equity: float,
         peak_equity: float,
         equity_curve: np.ndarray | None = None,
+        blocked=(),
+        locked: dict[str, float] | None = None,
     ) -> dict[str, float]:
         """Adjust multi-asset raw signal weights for risk controls.
 
-        Order: vol target → vol balance → position clamp →
-               leverage cap → drawdown control → Kelly.
+        Order: vol target / vol balance → Kelly → position clamp → leverage
+        cap → drawdown control. max_position_weight and max_leverage are
+        hard limits on the result (A-12); drawdown control, which only
+        reduces, is the final gate.
+
+        N-07: ``blocked`` assets (stopped out, B-01) are set to 0 first, so
+        they reserve no leverage budget. ``locked`` maps assets that cannot
+        trade this bar to their current exposure (weight of equity): they are
+        returned unchanged, count toward the leverage cap at that exposure,
+        and only the other assets are scaled, so the actual gross stays
+        within the cap. Drawdown control likewise scales tradable assets only.
         """
-        weights = dict(raw_weights)
+        locked = locked or {}
+        weights = {n: (0.0 if n in blocked else float(w)) for n, w in raw_weights.items()}
+        weights = self._pre_kelly_multi(bar, weights)
 
-        # 1. Volatility targeting (per-asset)
-        if self._vol_scalars_multi is not None:
-            for name in weights:
-                weights[name] *= self._vol_scalars_multi[name][bar]
+        # 3. Kelly criterion (before the caps, A-12)
+        if self.kelly_fraction > 0:
+            k = self._kelly_at(self._kelly_multi, bar)
+            weights = {n: w * k for n, w in weights.items()}
 
-        # 2. Volatility balancing (cross-asset)
-        if self._vol_balance_scalars is not None:
-            for name in weights:
-                weights[name] *= self._vol_balance_scalars[name][bar]
-
-        # 3. Per-asset position constraint
+        # 4. Per-asset position constraint (hard limit)
         for name in weights:
             weights[name] = float(np.clip(
                 weights[name],
@@ -174,63 +244,106 @@ class RiskManager:
                 self.max_position_weight,
             ))
 
-        # 4. Portfolio leverage constraint
-        total_abs = sum(abs(w) for w in weights.values())
-        if total_abs > self.max_leverage and total_abs > 0:
-            scale = self.max_leverage / total_abs
-            weights = {n: w * scale for n, w in weights.items()}
+        # 5. Portfolio leverage constraint (hard limit on actual gross)
+        tradable = [n for n in weights if n not in locked]
+        locked_gross = sum(abs(v) for v in locked.values())
+        total_abs = locked_gross + sum(abs(weights[n]) for n in tradable)
+        if total_abs > self.max_leverage:
+            free = sum(abs(weights[n]) for n in tradable)
+            scale = max(self.max_leverage - locked_gross, 0.0) / free if free > 0 else 0.0
+            for n in tradable:
+                weights[n] *= scale
 
-        # 5. Drawdown control (final gate)
+        # 6. Drawdown control (final gate, tradable assets)
         dd_s = self._dd_scale(equity, peak_equity)
         if dd_s < 1.0:
-            weights = {n: w * dd_s for n, w in weights.items()}
+            for n in tradable:
+                weights[n] *= dd_s
 
-        # 6. Kelly criterion
-        if self.kelly_fraction > 0 and equity_curve is not None:
-            k = self._kelly_scale(equity_curve, bar)
-            if k < 1.0:
-                weights = {n: w * k for n, w in weights.items()}
-            else:
-                weights = {n: w * k for n, w in weights.items()}
-
+        for n, exposure in locked.items():
+            weights[n] = float(exposure)
         return weights
 
     # ------------------------------------------------------------------ #
     #  Internal computations                                              #
     # ------------------------------------------------------------------ #
 
-    def _kelly_scale(self, equity_curve: np.ndarray, bar: int) -> float:
-        """Compute Kelly-optimal scaling from trailing equity returns.
+    def _vol_scale_single(self, bar: int, w: float) -> float:
+        """Vol-target multiplier for one asset at ``bar`` (1.0 when off)."""
+        if self.vol_target is None:
+            return 1.0
+        if not self._portfolio_mode:
+            return float(self._vol_scalars[bar]) if self._vol_scalars is not None else 1.0
+        sigma = self._port_sigma[bar] if self._port_sigma is not None else np.nan
+        if not np.isfinite(sigma) or w == 0:
+            return 1.0
+        return float(min(self.vol_target / (abs(w) * sigma), _MAX_VOL_SCALE))
 
-        Uses the continuous Kelly criterion: ``f* = mean(r) / var(r)``
-        where *r* is the trailing return series over ``kelly_lookback`` bars.
+    def _pre_kelly_multi(self, bar: int, weights: dict[str, float]) -> dict[str, float]:
+        """Vol targeting and vol balance: the pre-Kelly weights (B-09)."""
+        weights = dict(weights)
+        if self._vol_scalars_multi is not None:          # asset mode, per asset
+            for name in weights:
+                weights[name] *= self._vol_scalars_multi[name][bar]
+        if self._vol_balance_scalars is not None:        # cross-asset balance
+            for name in weights:
+                weights[name] *= self._vol_balance_scalars[name][bar]
+        if self._portfolio_mode and self._port_cov is not None:   # portfolio mode, w' S w
+            cov = self._port_cov[bar]
+            if np.all(np.isfinite(cov)):
+                w = np.array([weights.get(a, 0.0) for a in self._assets])
+                var = float(w @ cov @ w) * self._periods_per_year
+                if var > 1e-20:
+                    k = min(self.vol_target / np.sqrt(var), _MAX_VOL_SCALE)
+                    weights = {n: v * k for n, v in weights.items()}
+        return weights
 
-        The result is multiplied by ``kelly_fraction`` (half-Kelly = 0.5 is
-        standard practice) and capped at [0, 2.0] for safety.
+    def _kelly_at(self, series: np.ndarray | None, bar: int) -> float:
+        if series is None:
+            raise ValueError(
+                "Kelly sizing needs the signal series: call prepare()/prepare_multi() "
+                "with signals= (B-09: estimated from unscaled strategy returns)")
+        return float(series[bar])
 
-        Falls back to 1.0 if there is insufficient data.
+    def _kelly_series(self, r: np.ndarray) -> np.ndarray:
+        """Per-bar Kelly scale from unscaled returns r (r[0] unused).
+
+        Bar t uses r[t-lb+1 .. t] (lb = kelly_lookback returns): fraction *
+        mean / var (ddof 1) clipped to [0, 2]; t < lb -> 1.0 (warm-up); zero
+        variance -> 2.0 if mean > 0 else 0 (user decision 2026-12-20).
         """
         lb = self.kelly_lookback
-        if bar < lb:
-            return 1.0
+        out = np.ones(len(r))
+        for t in range(lb, len(r)):
+            win = r[t - lb + 1:t + 1]
+            win = win[np.isfinite(win)]
+            if len(win) < 2:
+                continue
+            mu, var = win.mean(), win.var(ddof=1)
+            if var < 1e-16:
+                out[t] = 2.0 if mu > 0 else 0.0
+            else:
+                out[t] = float(np.clip(self.kelly_fraction * mu / var, 0.0, 2.0))
+        return out
 
-        # Trailing equity slice
-        eq_slice = equity_curve[bar - lb : bar + 1]
-        # Compute returns from equity
-        rets = np.diff(eq_slice) / eq_slice[:-1]
-        rets = rets[np.isfinite(rets)]
+    def _rolling_sigma(self, rets: np.ndarray) -> np.ndarray:
+        """Annualized rolling std over vol_lookback returns; NaN in warm-up."""
+        lb = self.vol_lookback
+        sd = pd.Series(rets).rolling(lb, min_periods=lb).std(ddof=1).to_numpy().copy()
+        sd[np.arange(len(rets)) < lb] = np.nan
+        sd = sd * np.sqrt(self._periods_per_year)
+        sd[~(sd > 1e-10)] = np.nan
+        return sd
 
-        if len(rets) < 2:
-            return 1.0
-
-        mu = rets.mean()
-        var = rets.var(ddof=1)
-        if var < 1e-16:
-            return 1.0
-
-        f_star = mu / var
-        scaled = self.kelly_fraction * f_star
-        return float(np.clip(scaled, 0.0, 2.0))
+    def _rolling_cov(self, rets: np.ndarray) -> np.ndarray:
+        """Per-period covariance of returns over the vol_lookback bars ending
+        at t (ddof 1), shape (n, A, A); NaN before bar vol_lookback."""
+        n, a = rets.shape
+        lb = self.vol_lookback
+        out = np.full((n, a, a), np.nan)
+        for t in range(lb, n):
+            out[t] = np.cov(rets[t - lb + 1:t + 1], rowvar=False, ddof=1).reshape(a, a)
+        return out
 
     def _compute_vol_scalars(self, closes: np.ndarray) -> np.ndarray:
         """Per-bar scalar: vol_target / rolling_realized_vol.
@@ -330,3 +443,10 @@ class RiskManager:
 
         # Beyond last threshold: hold last scale factor
         return points[-1][1]
+
+
+def _returns(closes: np.ndarray) -> np.ndarray:
+    """Close-to-close simple returns, 0 at bar 0."""
+    r = np.zeros(len(closes))
+    r[1:] = np.diff(closes) / closes[:-1]
+    return r

@@ -111,7 +111,7 @@ class TestBacktest:
     def test_missing_data_file_404(self, client):
         r = client.post("/backtest", json={
             "strategy_name": "sma_cross",
-            "data_path": "/tmp/does_not_exist_12345.csv",
+            "data_path": "data/does_not_exist_12345.csv",   # A-30: inside the data root
         })
         assert r.status_code == 404
 
@@ -166,6 +166,30 @@ class TestMonteCarlo:
         ):
             assert key in stats
             assert isinstance(stats[key], (int, float))
+
+    def test_zero_drawdown_gives_zero_ruin(self, client, tmp_path, monkeypatch):
+        """A-01: ruin_threshold is a positive loss fraction at the API. Long-only
+        SMA cross on a strictly rising series: the only equity dip is the entry
+        commission, far above -50%, so prob_ruin must be 0 (it was always 1.0)."""
+        import numpy as np
+        import pandas as pd
+
+        from config.platform import platform_settings
+        monkeypatch.setattr(platform_settings, "api_data_roots", [tmp_path])   # A-30
+        c = 100 * 1.01 ** np.arange(200)
+        path = tmp_path / "rising.csv"
+        pd.DataFrame({"Date": pd.date_range("2024-01-01", periods=200, freq="h"),
+                      "Open": c, "High": c, "Low": c, "Close": c,
+                      "Volume": 1000.0}).to_csv(path, index=False)
+        r = client.post("/montecarlo", json={
+            "strategy_name": "sma_cross", "data_path": str(path),
+            "params": {"fast": 3, "slow": 5}, "n_paths": 100, "seed": 1,
+            "ruin_threshold": 0.5,
+        })
+        assert r.status_code == 200
+        stats = r.json()["stats"]
+        assert stats["worst_max_drawdown"] > -0.01
+        assert stats["prob_ruin"] == 0.0
 
     def test_bootstrap_method(self, client):
         r = client.post("/montecarlo", json={
@@ -290,7 +314,7 @@ class TestResearch:
 
     def test_missing_data_404(self, client):
         r = client.post("/research", json={
-            "data_path": "/tmp/does_not_exist_12345.csv",
+            "data_path": "data/does_not_exist_12345.csv",   # A-30: inside the data root
             "trials": 1,
         })
         assert r.status_code == 404
@@ -314,3 +338,115 @@ class TestAsync:
         r = await async_client.get("/strategies")
         assert r.status_code == 200
         assert "sma_cross" in r.json()["strategies"]
+
+
+# ── Batch B10a: A-30 data_path validation ─────────────────────────────
+
+import numpy as np  # noqa: E402
+import pandas as pd  # noqa: E402
+
+_ENDPOINTS = [
+    ("/backtest", {"strategy_name": "sma_cross", "params": {"fast": 3, "slow": 5}}),
+    ("/optimize", {"strategy_name": "sma_cross", "param_grid": {"fast": [3], "slow": [5]}}),
+    ("/optimize/bayesian", {"strategy_name": "sma_cross", "param_space": {"fast": [3, 5]}}),
+    ("/montecarlo", {"strategy_name": "sma_cross", "params": {"fast": 3, "slow": 5}}),
+    ("/research", {"trials": 1}),
+]
+
+
+def _outside_csv(tmp_path):
+    c = 100 * 1.01 ** np.arange(60)
+    p = tmp_path / "outside.csv"
+    pd.DataFrame({"Date": pd.date_range("2024-01-01", periods=60), "Open": c, "High": c,
+                  "Low": c, "Close": c, "Volume": 1.0}).to_csv(p, index=False)
+    return p
+
+
+@pytest.mark.parametrize("endpoint,body", _ENDPOINTS)
+def test_empty_data_path_is_a_422(client, endpoint, body):
+    """A-30: data_path defaults to "" and Path("") is the cwd, so the old
+    error was an IsADirectoryError -> 500. Without data_path or dataset_ref
+    the request is invalid: 422."""
+    r = client.post(endpoint, json={**body, "data_path": ""})
+    assert r.status_code == 422
+    assert "data_path or dataset_ref" in r.json()["detail"]
+
+
+@pytest.mark.parametrize("endpoint,body", _ENDPOINTS)
+def test_paths_outside_the_data_roots_are_refused(client, endpoint, body, tmp_path):
+    """A-30: data_path accepted any server path (a valid CSV outside the
+    data directory backtested with 200; /etc/hosts was read and its content
+    echoed in the error). Paths must resolve inside an allowed data root
+    (default: the repo's data/ directory): 403, before the file is opened."""
+    for path in (str(_outside_csv(tmp_path)), "/etc/hosts", "data/../pyproject.toml"):
+        r = client.post(endpoint, json={**body, "data_path": path})
+        assert r.status_code == 403, (path, r.status_code)
+        assert "outside the allowed data roots" in r.json()["detail"]
+
+
+def test_symlink_out_of_the_root_is_refused(client, tmp_path, monkeypatch):
+    """Resolution follows symlinks: a link inside an allowed root that points
+    outside it is refused."""
+    from config.platform import platform_settings
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "link.csv").symlink_to(_outside_csv(tmp_path))
+    monkeypatch.setattr(platform_settings, "api_data_roots", [root])
+    r = client.post("/backtest", json={"strategy_name": "sma_cross",
+                                       "data_path": str(root / "link.csv")})
+    assert r.status_code == 403
+
+
+def test_configured_root_and_lake_uris_are_allowed(client, tmp_path, monkeypatch):
+    from config.platform import platform_settings
+    monkeypatch.setattr(platform_settings, "api_data_roots", [tmp_path])
+    r = client.post("/backtest", json={"strategy_name": "sma_cross",
+                                       "data_path": str(_outside_csv(tmp_path)),
+                                       "params": {"fast": 3, "slow": 5}})
+    assert r.status_code == 200
+    r = client.post("/backtest", json={"strategy_name": "sma_cross",
+                                       "data_path": "lake://none/XXX/1h"})
+    assert r.status_code != 403   # lake URIs are resolved inside the lake
+
+
+@pytest.mark.parametrize("path,status", [
+    ("data", 422), ("data/", 422),                 # a directory inside the root
+    ("data/x\x00.csv", 422),                       # embedded NUL
+    ("data/catalog.db", 422),                      # not a data file type
+])
+def test_bad_paths_inside_the_root_are_422(client, path, status):
+    r = client.post("/backtest", json={"strategy_name": "sma_cross", "data_path": path})
+    assert r.status_code == status, (path, r.status_code, r.text[:120])
+
+
+def test_filesystem_root_as_data_root(client, monkeypatch):
+    """commonpath containment: a root of "/" contains every absolute path
+    (old prefix check built "//" and matched nothing)."""
+    import os
+    from pathlib import Path
+
+    from config.platform import platform_settings
+    monkeypatch.setattr(platform_settings, "api_data_roots", [Path("/")])
+    sample = os.path.join(os.path.dirname(__file__), "..", "data", "sample.csv")
+    r = client.post("/backtest", json={"strategy_name": "sma_cross",
+                                       "data_path": os.path.abspath(sample),
+                                       "params": {"fast": 3, "slow": 5}})
+    assert r.status_code == 200
+
+
+def test_montecarlo_accepts_a_dataset_ref_only_body(client):
+    """User decision 2026-12-21: MonteCarloIn.data_path is optional ("")
+    like the other four endpoints; a dataset_ref-only body reaches the ref
+    loader (here: no such catalog snapshot -> 422 from the loader), instead
+    of failing schema validation for a missing data_path."""
+    ref = {"source": "t", "symbol": "EURUSD", "timeframe": "1h", "layer": "gold",
+           "snapshot": "latest"}
+    r = client.post("/montecarlo", json={"strategy_name": "sma_cross", "dataset_ref": ref})
+    assert r.status_code == 422
+    assert "DatasetRef" in r.json()["detail"]
+
+
+def test_montecarlo_schema_data_path_optional():
+    from api.schemas import MonteCarloIn
+    assert MonteCarloIn(strategy_name="sma_cross").data_path == ""
+    assert "data_path" not in MonteCarloIn.model_json_schema().get("required", [])

@@ -13,6 +13,8 @@ from typing import Any
 
 import pandas as pd
 
+from models.data_requirements import DataField
+
 
 class Category(str, Enum):
     TREND = "trend"
@@ -28,6 +30,9 @@ class Indicator(ABC):
     name: str
     category: Category
     param_space: dict[str, list[Any]]  # param_name -> list of candidate values
+    # Data the indicator needs beyond OHLC (A-new-1). Datasets without it
+    # exclude the indicator (indicators.pool.eligible_pool).
+    data_requirements: frozenset[DataField] = frozenset()
 
     @abstractmethod
     def generate(self, df: pd.DataFrame, **params) -> pd.Series:

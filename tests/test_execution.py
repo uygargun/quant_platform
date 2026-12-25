@@ -640,3 +640,61 @@ class TestBackwardCompat:
         np.testing.assert_allclose(
             r1.equity_curve.values, r2.equity_curve.values, atol=1e-10,
         )
+
+
+# ── R-1 / B-10: causal reference volatility (user decision 2026-12-20) ──
+
+class TestVolSlippageCausalReference:
+    """ref_vol (when not given) = expanding median of the rolling vol over
+    bars whose window is full (bar >= lookback); scalar = vol / ref there,
+    1.0 before (and wherever ref <= 0). Never the full-sample median."""
+
+    def test_hand_values(self):
+        """closes 100, 101, 100, 102, 101, lookback 2. Returns r1..r4;
+        vol[t] = std(r[t-1], r[t], ddof=1). Scalars: bars 0-1 warm-up = 1;
+        bar 2 = vol2 / vol2 = 1; bar 3 = vol3 / median(vol2, vol3);
+        bar 4 = vol4 / median(vol2, vol3, vol4)."""
+        c = np.array([100.0, 101, 100, 102, 101])
+        r = np.diff(c) / c[:-1]
+        vol = {t: np.std(r[t - 2:t], ddof=1) for t in (2, 3, 4)}
+        m = VolSlippageCost(lookback=2)
+        m.prepare(c, None)
+        expected = [1.0, 1.0, 1.0,
+                    vol[3] / np.median([vol[2], vol[3]]),
+                    vol[4] / np.median([vol[2], vol[3], vol[4]])]
+        np.testing.assert_allclose(m._vol_scalar, expected, rtol=1e-12)
+
+    def test_prefix_invariance(self):
+        rng = np.random.default_rng(3)
+        base = 100 * np.cumprod(1 + rng.normal(0, 0.01, 200))
+        fut = base[-1] * np.cumprod(1 + rng.normal(0, 0.05, 200))
+        a, b = VolSlippageCost(lookback=20), VolSlippageCost(lookback=20)
+        a.prepare(base, None)
+        b.prepare(np.r_[base, fut], None)
+        np.testing.assert_array_equal(a._vol_scalar, b._vol_scalar[:200])
+
+    def test_warmup_scalar_is_one(self):
+        rng = np.random.default_rng(4)
+        m = VolSlippageCost(lookback=10)
+        m.prepare(100 * np.cumprod(1 + rng.normal(0, 0.02, 50)), None)
+        assert (m._vol_scalar[:10] == 1.0).all()
+
+    @pytest.mark.parametrize("kw", [{}, {"close_on_end": True}], ids=["numba", "python"])
+    def test_backtest_prefix_invariance(self, kw):
+        """Engine level, both paths: equity up to bar 199 is unchanged when a
+        high-volatility future is appended."""
+        from config import BacktestConfig
+        from engine.backtest import Backtester
+        rng = np.random.default_rng(5)
+        c = np.r_[100 * np.cumprod(1 + rng.normal(0, 0.01, 200)), np.zeros(200)]
+        c[200:] = c[199] * np.cumprod(1 + rng.normal(0, 0.05, 200))
+        idx = pd.date_range("2024-01-01", periods=400, freq="h", tz="UTC")
+        df = pd.DataFrame({"open": np.r_[c[0], c[:-1]], "high": c, "low": c, "close": c,
+                           "volume": 1e6}, index=idx)
+        df["high"] = df[["open", "close"]].max(axis=1)
+        df["low"] = df[["open", "close"]].min(axis=1)
+        sig = pd.DataFrame({"signal": np.resize([1.0, 0.5, -0.5, 0.0], 400)}, index=idx)
+        cfg = BacktestConfig(cost_model=VolSlippageCost(lookback=10), **kw)
+        short = Backtester(cfg).run(df.iloc[:200], sig.iloc[:200]).equity_curve.values
+        full = Backtester(cfg).run(df, sig).equity_curve.values
+        np.testing.assert_allclose(full[:199], short[:199], rtol=0, atol=1e-9)

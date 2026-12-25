@@ -720,3 +720,658 @@ def test_vol_slippage_multi_edge_case_single_bar_lookback():
     result = Backtester(cfg).run_multi(prices, signals)
     assert not np.any(np.isnan(result.equity_curve.values))
     assert len(result.trades) > 0
+
+
+# =====================================================================
+# Multi-asset stop-loss / take-profit (parity with single-asset engine)
+# =====================================================================
+
+def test_multi_asset_stop_loss_matches_single_asset():
+    """A stop-loss on one asset of a multi-asset run must fire identically
+    to the same asset backtested alone (flat prices keep the other asset
+    inert)."""
+    # Asset A: long entry at 100, then a bar whose low pierces the 5% stop.
+    df_a = _make_ohlcv(
+        opens= [100, 100, 100, 100, 100],
+        closes=[100, 100,  90,  90,  90],   # bar 2 low = 89 → stop at 95 hit
+    )
+    # Asset B: completely flat, no signals.
+    df_b = _make_ohlcv(
+        opens= [50, 50, 50, 50, 50],
+        closes=[50, 50, 50, 50, 50],
+    )
+    sigs_a = _make_signals(df_a.index, [1.0, 1.0, 1.0, 1.0, 0.0])
+    sigs_b = _make_signals(df_b.index, [0.0, 0.0, 0.0, 0.0, 0.0])
+
+    cfg = BacktestConfig(
+        initial_capital=10_000, cost_model=ZeroCost(), stop_loss_pct=0.05,
+    )
+
+    r_single = Backtester(cfg).run(df_a, sigs_a)
+    r_multi = Backtester(cfg).run_multi(
+        {"A": df_a, "B": df_b}, {"A": sigs_a, "B": sigs_b},
+    )
+
+    # The stop fired in both runs at the same price
+    assert len(r_single.trades) >= 1
+    a_trades = r_multi.trades[r_multi.trades["asset"] == "A"]
+    assert len(a_trades) == len(r_single.trades)
+    np.testing.assert_allclose(
+        a_trades["exit_price"].values, r_single.trades["exit_price"].values,
+    )
+    # Stop price = 100 * (1 - 0.05) = 95
+    assert a_trades.iloc[0]["exit_price"] == pytest.approx(95.0)
+    # Portfolio equity matches single-asset equity (B never trades)
+    np.testing.assert_allclose(
+        r_multi.equity_curve.values, r_single.equity_curve.values,
+    )
+
+
+def test_multi_asset_take_profit_fires_per_asset():
+    """Take-profit closes only the asset that hit its target."""
+    df_a = _make_ohlcv(
+        opens= [100, 100, 100, 100],
+        closes=[100, 100, 112, 112],   # bar 2 high = 113 → TP at 110 hit
+    )
+    df_b = _make_ohlcv(
+        opens= [50, 50, 50, 50],
+        closes=[50, 50, 50, 50],       # never reaches +10%
+    )
+    sigs_a = _make_signals(df_a.index, [1.0, 1.0, 1.0, 1.0])
+    sigs_b = _make_signals(df_b.index, [1.0, 1.0, 1.0, 1.0])
+
+    cfg = BacktestConfig(
+        initial_capital=10_000, cost_model=ZeroCost(), take_profit_pct=0.10,
+    )
+    result = Backtester(cfg).run_multi(
+        {"A": df_a, "B": df_b}, {"A": sigs_a, "B": sigs_b},
+    )
+
+    closed_assets = set(result.trades["asset"])
+    assert "A" in closed_assets
+    a_trades = result.trades[result.trades["asset"] == "A"]
+    # TP price = 100 * 1.10 = 110, profitable long exit
+    assert a_trades.iloc[0]["exit_price"] == pytest.approx(110.0)
+    assert a_trades.iloc[0]["pnl"] > 0
+
+
+# ── A-13: run_multi close_on_end, open positions, benchmark ──────────
+
+def _a13_df(seed, n=150):
+    rng = np.random.default_rng(seed)
+    c = 100 * np.cumprod(1 + rng.normal(0, 0.01, n))
+    o = np.roll(c, 1) * (1 + rng.normal(0, 0.002, n))
+    o[0] = 100.0
+    idx = pd.date_range("2020-01-01", periods=n, freq="D", tz="UTC")
+    df = pd.DataFrame({"open": o, "high": np.maximum(o, c) * 1.002,
+                       "low": np.minimum(o, c) * 0.998, "close": c, "volume": 1e6}, index=idx)
+    w = np.clip(np.cumsum(rng.normal(0, 0.3, n)) / 5, -1, 1)
+    w[-3:] = 0.7 if seed % 2 == 0 else -0.7          # end in a position
+    return df, pd.DataFrame({"signal": w}, index=idx)
+
+
+@pytest.mark.parametrize("seed", range(3))
+@pytest.mark.parametrize("cfg_kw", [
+    {}, {"close_on_end": True},
+    {"close_on_end": True, "stop_loss_pct": 0.02, "take_profit_pct": 0.04},
+    {"close_on_end": True, "volume_limit": 0.5},
+], ids=["default", "close_on_end", "close_on_end+sl_tp", "close_on_end+volume_limit"])
+def test_one_asset_multi_matches_single(seed, cfg_kw):
+    """A-13 parity: run_multi with one asset must equal Backtester.run for every
+    config flag — equity, trades, open positions and ALL metrics, including the
+    benchmark-relative ones (alpha, beta, information ratio, tracking error).
+    Before the fix close_on_end was ignored, open_positions was None and the
+    benchmark metrics were missing."""
+    df, sig = _a13_df(seed)
+    cfg = BacktestConfig(cost_model=FlatCost(bps=8), **cfg_kw)
+    s = Backtester(cfg).run(df, sig)
+    m = Backtester(cfg).run_multi({"A": df}, {"A": sig})
+    np.testing.assert_allclose(m.equity_curve.to_numpy(), s.equity_curve.to_numpy(), rtol=1e-12)
+    pd.testing.assert_frame_equal(m.trades.drop(columns="asset").reset_index(drop=True),
+                                  s.trades.reset_index(drop=True), rtol=1e-12)
+    assert m.open_positions is not None
+    pd.testing.assert_frame_equal(m.open_positions.drop(columns="asset").reset_index(drop=True),
+                                  s.open_positions.reset_index(drop=True), rtol=1e-12)
+    assert set(m.metrics) == set(s.metrics)
+    for k, v in s.metrics.items():
+        assert m.metrics[k] == pytest.approx(v, rel=1e-10, abs=1e-12), k
+    np.testing.assert_allclose(m.benchmark_equity.to_numpy(), s.benchmark_equity.to_numpy(),
+                               rtol=1e-12)
+
+
+@pytest.mark.parametrize("cost", ["vol_slippage", "sqrt_impact"])
+def test_one_asset_parity_volume_dependent_costs(cost):
+    """Parity with costs that depend on the bar's volume and index, and
+    varying volume, so the liquidation's vols[-1] / bar_idx=n-1 are checked
+    (FlatCost with constant volume cannot tell them apart)."""
+    df, sig = _a13_df(0)
+    df = df.assign(volume=np.random.default_rng(9).uniform(2e5, 2e6, len(df)))
+    cm = VolSlippageCost() if cost == "vol_slippage" else SqrtImpactCost()
+    cfg = BacktestConfig(cost_model=cm, close_on_end=True)
+    s = Backtester(cfg).run(df, sig)
+    cfg2 = BacktestConfig(cost_model=VolSlippageCost() if cost == "vol_slippage"
+                          else SqrtImpactCost(), close_on_end=True)
+    m = Backtester(cfg2).run_multi({"A": df}, {"A": sig})
+    np.testing.assert_allclose(m.equity_curve.to_numpy(), s.equity_curve.to_numpy(), rtol=1e-12)
+    pd.testing.assert_frame_equal(m.trades.drop(columns="asset").reset_index(drop=True),
+                                  s.trades.reset_index(drop=True), rtol=1e-12)
+
+
+def test_close_on_end_mixed_long_short_hand_values():
+    """Capital 10000, FlatCost 10 bps. A: open = close = 100 except close[3] =
+    110, weight +0.5. B: 50 except close[3] = 40, weight -0.5. Entry at open[1]:
+    A long 50 sh (cost 5), B short 100 sh (cost 5); cash 9990. Liquidation at
+    the last closes: A sells 50 @110 (cost 5.5), B covers 100 @40 (cost 4.0).
+    Final equity = cash = 9990 + 5500 - 4000 - 5.5 - 4.0 = 11480.5.
+    Trades: A gross 500, cost 10.5, pnl 489.5; B gross 1000, cost 9, pnl 991."""
+    idx = pd.date_range("2020-01-01", periods=4, freq="D", tz="UTC")
+    def px(o, c):
+        o, c = np.asarray(o, float), np.asarray(c, float)
+        return pd.DataFrame({"open": o, "high": np.maximum(o, c), "low": np.minimum(o, c),
+                             "close": c, "volume": 1e6}, index=idx)
+    a = px([100] * 4, [100, 100, 100, 110])
+    b = px([50] * 4, [50, 50, 50, 40])
+    r = Backtester(BacktestConfig(cost_model=FlatCost(bps=10), close_on_end=True)).run_multi(
+        {"A": a, "B": b},
+        {"A": pd.DataFrame({"signal": 0.5}, index=idx),
+         "B": pd.DataFrame({"signal": -0.5}, index=idx)})
+    assert r.equity_curve.iloc[-1] == pytest.approx(11480.5, abs=1e-9)
+    t = r.trades.set_index("asset")
+    assert (t.loc["A", "gross_pnl"], t.loc["A", "cost"], t.loc["A", "pnl"]) == pytest.approx(
+        (500.0, 10.5, 489.5), abs=1e-9)
+    assert (t.loc["B", "gross_pnl"], t.loc["B", "cost"], t.loc["B", "pnl"]) == pytest.approx(
+        (1000.0, 9.0, 991.0), abs=1e-9)
+    assert len(r.open_positions) == 0
+
+
+def test_close_on_end_liquidates_every_asset():
+    """Two assets, both long at the end: close_on_end must leave no open
+    position, and each asset gets a closing trade at the last bar."""
+    a, sa = _a13_df(0)
+    b, sb = _a13_df(2)
+    r = Backtester(BacktestConfig(cost_model=FlatCost(bps=8), close_on_end=True)).run_multi(
+        {"A": a, "B": b}, {"A": sa * 0.5, "B": sb * 0.5})
+    assert len(r.open_positions) == 0
+    assert set(r.trades.loc[r.trades["exit_time"] == a.index[-1], "asset"]) == {"A", "B"}
+
+
+def test_equal_weight_buy_and_hold_benchmark():
+    """User decisions 2026-12-19 (equal weight, held) and 2026-12-20 (B-07:
+    same engine, timing and costs as the strategy). Changed from "split at
+    the first close": the benchmark buys at open[1] like any signal.
+    A opens 100, closes 100, 105, 110; B opens 50, closes 50, 45, 40.
+    Weights 0.5: A 5000/100 = 50 shares, B 5000/50 = 100 shares at open[1].
+    Equity: 10000, 50*105 + 100*45 = 9750, 50*110 + 100*40 = 9500."""
+    idx = pd.date_range("2020-01-01", periods=3, freq="D", tz="UTC")
+    def px(o, c):
+        o, c = np.asarray(o, float), np.asarray(c, float)
+        return pd.DataFrame({"open": o, "high": np.maximum(o, c), "low": np.minimum(o, c),
+                             "close": c, "volume": 1e6}, index=idx)
+    flat = pd.DataFrame({"signal": 0.0}, index=idx)
+    r = Backtester(BacktestConfig(cost_model=ZeroCost())).run_multi(
+        {"A": px([100] * 3, [100, 105, 110]), "B": px([50] * 3, [50, 45, 40])},
+        {"A": flat, "B": flat})
+    np.testing.assert_allclose(r.benchmark_equity.to_numpy(), [10000.0, 9750.0, 9500.0],
+                               rtol=1e-12)
+    assert "alpha" in r.metrics and "beta" in r.metrics
+
+
+def test_multi_benchmark_pays_the_cost_model():
+    """B-07: same as above with FlatCost 10 bps: entry costs 5000 * 10 bps =
+    5 per asset, so equity is 10 lower on bars 1 and 2."""
+    from engine.costs import FlatCost
+    idx = pd.date_range("2020-01-01", periods=3, freq="D", tz="UTC")
+    def px(o, c):
+        o, c = np.asarray(o, float), np.asarray(c, float)
+        return pd.DataFrame({"open": o, "high": np.maximum(o, c), "low": np.minimum(o, c),
+                             "close": c, "volume": 1e6}, index=idx)
+    flat = pd.DataFrame({"signal": 0.0}, index=idx)
+    r = Backtester(BacktestConfig(cost_model=FlatCost(bps=10))).run_multi(
+        {"A": px([100] * 3, [100, 105, 110]), "B": px([50] * 3, [50, 45, 40])},
+        {"A": flat, "B": flat})
+    np.testing.assert_allclose(r.benchmark_equity.to_numpy(), [10000.0, 9740.0, 9490.0],
+                               rtol=1e-12)
+
+
+def test_multi_capped_residual_completes():
+    """N-08 in run_multi: A's first fill is capped at 97 of 100 shares (weight
+    1.0 of 10000 at 100); the 3% residual inside the 5% band still fills."""
+    idx = pd.date_range("2020-01-01", periods=5, freq="D", tz="UTC")
+    a = pd.DataFrame({"open": 100.0, "high": 100.0, "low": 100.0, "close": 100.0,
+                      "volume": [97, 1e6, 1e6, 1e6, 1e6]}, index=idx)
+    sig = pd.DataFrame({"signal": 1.0}, index=idx)
+    r = Backtester(BacktestConfig(cost_model=ZeroCost(), volume_limit=1.0)).run_multi(
+        {"A": a}, {"A": sig})
+    assert r.open_positions.iloc[0]["shares"] == pytest.approx(100.0)
+
+
+def test_multi_benchmark_timing_with_a_gap():
+    """open[1] != close[0]: A buys 5000/102 shares at 102, B 5000/48 at 48.
+    Equity at close 1: 5000/102*105 + 5000/48*45; close 2: *110 and *40."""
+    idx = pd.date_range("2020-01-01", periods=3, freq="D", tz="UTC")
+    def px(o, c):
+        o, c = np.asarray(o, float), np.asarray(c, float)
+        return pd.DataFrame({"open": o, "high": np.maximum(o, c), "low": np.minimum(o, c),
+                             "close": c, "volume": 1e6}, index=idx)
+    flat = pd.DataFrame({"signal": 0.0}, index=idx)
+    r = Backtester(BacktestConfig(cost_model=ZeroCost())).run_multi(
+        {"A": px([100, 102, 108], [100, 105, 110]), "B": px([50, 48, 44], [50, 45, 40])},
+        {"A": flat, "B": flat})
+    a, b = 5000 / 102, 5000 / 48
+    np.testing.assert_allclose(r.benchmark_equity.to_numpy(),
+                               [10_000, a * 105 + b * 45, a * 110 + b * 40], rtol=1e-12)
+
+
+# ── B5 / N-07: leverage cap with stopped-out and non-tradable assets ──
+
+def _n07_px(lows=None, vols=None, n=6):
+    idx = pd.date_range("2024-01-01", periods=n, freq="h", tz="UTC")
+    c = np.full(n, 100.0)
+    lo = c if lows is None else np.asarray(lows, float)
+    v = 1e6 if vols is None else np.asarray(vols, float)
+    return pd.DataFrame({"open": c, "high": c, "low": lo, "close": c, "volume": v}, index=idx)
+
+
+def test_stopped_asset_reserves_no_leverage_budget():
+    """N-07 (user decision 2026-12-20): signals 1/1, max_leverage 1. Both
+    start at 0.5 (50 shares at 100). B's stop (5%) fills at 95 on bar 2:
+    loss 50 * 5 = 250, equity 9750. B is blocked and reserves no budget, so
+    A goes to weight 1.0 = 9750 / 100 = 97.5 shares (old: weight 0.5)."""
+    from engine.risk import RiskManager
+    a, b = _n07_px(), _n07_px(lows=[100, 100, 90, 100, 100, 100])
+    sig = pd.DataFrame({"signal": 1.0}, index=a.index)
+    r = Backtester(BacktestConfig(cost_model=ZeroCost(), stop_loss_pct=0.05, rebalance_band=0.0,
+                                  risk_manager=RiskManager(max_leverage=1.0))).run_multi(
+        {"A": a, "B": b}, {"A": sig, "B": sig})
+    op = r.open_positions.set_index("asset")["shares"]
+    assert op["A"] == pytest.approx(97.5) and "B" not in op.index
+
+
+@pytest.mark.parametrize("cap", ["risk_manager", "max_gross"])
+def test_non_tradable_holding_counts_at_current_exposure(cap):
+    """B holds weight 1.0 (100 shares) and cannot trade at opens 3 and 4
+    (zero volume); A's signal turns 1 at bar 2; cap 1. A's close spikes to
+    110 on bar 3 (open 4 = 110, back to 100 at bar 5). Old: A bought 0.5 at
+    open 3 = 100 while B stayed at 1.0 (gross 1.5) and equity at close 3 =
+    10000 + 50 * 10 = 10500. Now A gets cap - |B| = 0 there: equity stays
+    10000; at open 5 (B tradable) both go to 0.5."""
+    from engine.risk import RiskManager
+    a = _n07_px()
+    a["close"] = [100, 100, 100, 110, 100, 100.0]
+    a["open"] = [100, 100, 100, 100, 110, 100.0]
+    a["high"] = a[["open", "close"]].max(axis=1)
+    a["low"] = a[["open", "close"]].min(axis=1)
+    b = _n07_px(vols=[1e6, 1e6, 1e6, 0, 0, 1e6])
+    sa = pd.DataFrame({"signal": [0, 0, 1, 1, 1, 1.0]}, index=a.index)
+    sb = pd.DataFrame({"signal": 1.0}, index=a.index)
+    kw = ({"risk_manager": RiskManager(max_leverage=1.0)} if cap == "risk_manager"
+          else {"max_gross_leverage": 1.0})
+    r = Backtester(BacktestConfig(cost_model=ZeroCost(), rebalance_band=0.0, **kw)).run_multi(
+        {"A": a, "B": b}, {"A": sa, "B": sb})
+    np.testing.assert_allclose(r.equity_curve.values[:5], [10_000] * 5, rtol=1e-12)
+    assert r.open_positions.set_index("asset")["shares"].to_dict() == pytest.approx(
+        {"A": 50.0, "B": 50.0})
+
+
+def test_actual_gross_never_exceeds_the_cap(monkeypatch):
+    """Property (no stops, so the last fill at a timestamp is the open's
+    rebalance): after the fills at open t, sum |holdings| * open[t] /
+    equity[t-1] <= cap, with 20% zero-volume bars, a 5% band and both
+    position modes. open[t] = close[t-1], so weights at the fill equal
+    weights at close t-1. Holdings are recorded by instrumenting the
+    engine's position objects and fills."""
+    import engine.backtest as bt
+    from config import PositionMode
+    from engine.risk import RiskManager
+    rng = np.random.default_rng(3)
+    n, names = 250, ["A", "B", "C"]
+    idx = pd.date_range("2024-01-01", periods=n, freq="h", tz="UTC")
+    prices, sigs = {}, {}
+    for k in names:
+        c = 100 * np.cumprod(1 + rng.normal(0, 0.01, n))
+        o = np.r_[c[0], c[:-1]]
+        v = np.where(rng.random(n) < 0.2, 0.0, 1e6)
+        prices[k] = pd.DataFrame({"open": o, "high": np.maximum(o, c), "low": np.minimum(o, c),
+                                  "close": c, "volume": v}, index=idx)
+        sigs[k] = pd.DataFrame({"signal": np.round(rng.uniform(-1, 1, n), 1)}, index=idx)
+    for mode in (PositionMode.PYRAMIDING, PositionMode.ONE_POSITION_ONLY):
+        created, fills = [], []
+
+        def make_rec(base, created=created):
+            def init(self, *args, _base=base, _created=created, **kwargs):
+                _base.__init__(self, *args, **kwargs)
+                _created.append(self)
+            return type("Rec", (base,), {"__init__": init})
+
+        def spy(pos, target, price, cost, t, _real=bt._apply_fill, fills=fills):
+            out = _real(pos, target, price, cost, t)
+            fills.append((pos, pos.holdings, t))   # (position, holdings after, fill time)
+            return out
+
+        Rec = make_rec(bt._Pos)
+
+        monkeypatch.setattr(bt, "_Pos", Rec)
+        monkeypatch.setattr(bt, "_apply_fill", spy)
+        cfg = BacktestConfig(cost_model=ZeroCost(), position_mode=mode,
+                             risk_manager=RiskManager(max_leverage=1.0, max_position_weight=1.0))
+        res = Backtester(cfg).run_multi(prices, sigs)
+        monkeypatch.undo()
+        owner = {id(p): name for p, name in zip(created[:len(names)], sorted(names))}
+        held = {k: 0.0 for k in names}
+        at_time = {}
+        for pos, h, t in fills:
+            if id(pos) in owner:
+                held[owner[id(pos)]] = h
+                at_time[t] = dict(held)
+        eq = res.equity_curve.to_numpy()
+        assert at_time, "no fills recorded"
+        for t, h in at_time.items():
+            j = idx.get_loc(t)
+            gross = sum(abs(h[k]) * prices[k]["open"].iloc[j] for k in names) / eq[j - 1]
+            assert gross <= 1.0 + 1e-9, (mode, j, gross)
+
+
+
+def _record_gross(monkeypatch, prices, sigs, cfg):
+    """Run run_multi with the engine's position objects and fills recorded;
+    return [(bar, gross, untraded)] after the last fill at each timestamp,
+    gross = sum |holdings| * open[bar] / equity[bar-1] (the sizing equity),
+    untraded = the same sum over assets with no fill at that open (holdings
+    that could not or did not trade, which no order can reduce)."""
+    import engine.backtest as bt
+    created, fills = [], []
+
+    def init(self, *args, _base=bt._Pos, **kwargs):
+        _base.__init__(self, *args, **kwargs)
+        created.append(self)
+
+    def spy(pos, target, price, cost, t, _real=bt._apply_fill):
+        out = _real(pos, target, price, cost, t)
+        fills.append((pos, pos.holdings, t))
+        return out
+
+    monkeypatch.setattr(bt, "_Pos", type("Rec", (bt._Pos,), {"__init__": init}))
+    monkeypatch.setattr(bt, "_apply_fill", spy)
+    res = Backtester(cfg).run_multi(prices, sigs)
+    monkeypatch.undo()
+    names = sorted(prices)
+    owner = {id(p): k for p, k in zip(created[:len(names)], names)}
+    held, at, traded = {k: 0.0 for k in names}, {}, {}
+    for pos, h, t in fills:
+        if id(pos) in owner:
+            held[owner[id(pos)]] = h
+            at[t] = dict(held)
+            traded.setdefault(t, set()).add(owner[id(pos)])
+    idx = next(iter(prices.values())).index
+    eq = res.equity_curve.to_numpy()
+    out = []
+    for t, h in at.items():
+        j = idx.get_loc(t)
+        if j == 0:
+            continue
+        w = {k: abs(h[k]) * prices[k]["open"].loc[t] / eq[j - 1] for k in names}
+        out.append((j, sum(w.values()), sum(v for k, v in w.items() if k not in traded[t])))
+    return out
+
+
+def _frame(o, c, v):
+    idx = pd.date_range("2024-01-01", periods=len(c), freq="h", tz="UTC")
+    o, c = np.asarray(o, float), np.asarray(c, float)
+    return pd.DataFrame({"open": o, "high": np.maximum(o, c), "low": np.minimum(o, c),
+                         "close": c, "volume": np.asarray(v, float)}, index=idx)
+
+
+def test_volume_capped_reduction_counts_at_reachable_exposure(monkeypatch):
+    """A holds 1.0 (100 shares); B's signal turns 1 at bar 2; cap 1. A may
+    sell only 100 * 0.1 = 10 shares per bar (volume_limit), so it can reach
+    0.9, then 0.8, ...; B may only take the room left. Old: B jumped to 0.5
+    while A was still 0.9 -> gross 1.4."""
+    from engine.risk import RiskManager
+    n = 10
+    a = _frame([100] * n, [100] * n, [1e6, 1e6] + [100] * (n - 2))
+    b = _frame([100] * n, [100] * n, [1e6] * n)
+    sa = pd.DataFrame({"signal": 1.0}, index=a.index)
+    sb = pd.DataFrame({"signal": [0, 0] + [1.0] * (n - 2)}, index=a.index)
+    cfg = BacktestConfig(cost_model=ZeroCost(), rebalance_band=0.0, volume_limit=0.1,
+                         risk_manager=RiskManager(max_leverage=1.0))
+    gross = _record_gross(monkeypatch, {"A": a, "B": b}, {"A": sa, "B": sb}, cfg)
+    assert max(g for _, g, _ in gross) <= 1.0 + 1e-9
+
+
+def test_locked_position_is_valued_at_the_fill_open(monkeypatch):
+    """B is short 0.5 (50 shares at 100) and cannot trade at open 3 (zero
+    volume), where it gaps to 120; A's signal turns 1 at bar 2; cap 1.
+    At open 3 B's exposure is 50 * 120 / 10000 = 0.6, so A may take 0.4.
+    Old: B valued at close 2 (0.5) -> A 0.5 -> gross 1.1 at the open."""
+    from engine.risk import RiskManager
+    a = _frame([100] * 6, [100] * 6, [1e6] * 6)
+    b = _frame([100, 100, 100, 120, 120, 120], [100, 100, 100, 120, 120, 120],
+               [1e6, 1e6, 1e6, 0, 1e6, 1e6])
+    sa = pd.DataFrame({"signal": [0, 0, 1, 1, 1, 1.0]}, index=a.index)
+    sb = pd.DataFrame({"signal": -0.5}, index=a.index)
+    cfg = BacktestConfig(cost_model=ZeroCost(), rebalance_band=0.0,
+                         risk_manager=RiskManager(max_leverage=1.0))
+    gross = {j: g for j, g, _ in _record_gross(monkeypatch, {"A": a, "B": b},
+                                               {"A": sa, "B": sb}, cfg)}
+    assert gross[3] <= 1.0 + 1e-9
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_gross_cap_with_gaps_and_binding_volume_limit(monkeypatch, seed):
+    """Property with open gaps (open != previous close) and a binding volume
+    limit, both caps, band and zero-volume bars: gross after every open stays
+    within the cap, unless the positions that did not trade already exceed it
+    on their own (price moves on holdings that cannot trade; the tradable
+    assets are then at 0)."""
+    from engine.risk import RiskManager
+    rng = np.random.default_rng(seed)
+    n, names = 200, ["A", "B", "C"]
+    prices, sigs = {}, {}
+    for k in names:
+        c = 100 * np.cumprod(1 + rng.normal(0, 0.01, n))
+        o = c * (1 + rng.normal(0, 0.02, n))
+        v = np.where(rng.random(n) < 0.2, 0.0, rng.uniform(50, 400, n))
+        prices[k] = _frame(o, c, v)
+        sigs[k] = pd.DataFrame({"signal": np.round(rng.uniform(-1, 1, n), 1)},
+                               index=prices[k].index)
+    cfg = BacktestConfig(cost_model=ZeroCost(), volume_limit=0.5, max_gross_leverage=1.0,
+                         risk_manager=RiskManager(max_leverage=1.0, max_position_weight=1.0))
+    gross = _record_gross(monkeypatch, prices, sigs, cfg)
+    assert gross
+    for j, g, untraded in gross:
+        assert g <= max(1.0, untraded) + 1e-9, (j, g, untraded)
+
+
+# ── Batch B12: volume-limited reduction vs the rebalance band ────────
+
+def _reduce_case():
+    """Price 100 throughout, ZeroCost, capital 10,000, default 5 pp band.
+    Signal -0.5 at bar 0 -> short 50 shares at open[1] (bar-0 volume 1e6).
+    Signal 0 from bar 1 on, with volume 4 and volume_limit 0.5: each fill
+    can buy back at most 0.5 * 4 = 2 shares (volume of the signal bar)."""
+    n = 6
+    idx = pd.date_range("2024-01-01", periods=n, freq="D")
+    px = pd.DataFrame({"open": 100.0, "high": 100.0, "low": 100.0, "close": 100.0,
+                       "volume": [1e6] + [4.0] * (n - 1)}, index=idx)
+    sig = pd.DataFrame({"signal": [-0.5] + [0.0] * (n - 1)}, index=idx)
+    return px, sig
+
+
+@pytest.mark.parametrize("one_pos", [False, True], ids=["pyramiding", "one_position"])
+@pytest.mark.parametrize("single_path", ["numba", "python"])
+def test_capped_reduction_is_not_stopped_by_the_band(single_path, one_pos, monkeypatch):
+    """Hand derivation: the target is 0 (signal 0); fills at opens 2..5 each
+    buy the capped 2 shares: holdings -50 -> -48 -> -46 -> -44 -> -42. The
+    band compares the position with its TARGET (|-0.5 - 0| = 0.5 > 0.05),
+    not with the weight a capped fill can reach (-0.48, 2 pp away). Old
+    run_multi compared with the reachable weight and never traded. Same in
+    ONE_POSITION_ONLY: signal 0 is not a same-direction signal (old run_multi
+    took the side from the reachable weight, -0.48, and skipped).
+    `single_path` only switches the single-asset REFERENCE run (run_multi has
+    no Numba path)."""
+    from engine.costs import ZeroCost
+    if single_path == "python":
+        monkeypatch.setattr(Backtester, "_can_use_numba", lambda self: False)
+    px, sig = _reduce_case()
+    from config import PositionMode
+    mode = PositionMode.ONE_POSITION_ONLY if one_pos else PositionMode.PYRAMIDING
+    cfg = BacktestConfig(initial_capital=10_000.0, cost_model=ZeroCost(), volume_limit=0.5,
+                         compute_regimes=False, position_mode=mode)
+    single = Backtester(cfg).run(px, sig)
+    multi = Backtester(cfg).run_multi({"A": px}, {"A": sig})
+    for r in (single, multi):
+        assert r.open_positions["shares"].iloc[0] == pytest.approx(42.0)
+        assert r.traded_notional == pytest.approx((50 + 4 * 2) * 100.0)
+    np.testing.assert_allclose(multi.equity_curve.values, single.equity_curve.values,
+                               rtol=1e-12)
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_one_asset_multi_matches_single_under_volume_limits(seed):
+    """The B8 reviewer's sweep: random +-1/0.5/0 signals with gaps, volume
+    limit 0.5, several cost models, plain / SL-TP + close_on_end /
+    max_gross_leverage / ONE_POSITION_ONLY: a one-asset run_multi equals the
+    single-asset run (Python path) in costs, turnover, trades and equity."""
+    from engine.costs import FlatCost, SpreadCost, SqrtImpactCost
+    rng = np.random.default_rng(seed)
+    n = 300
+    idx = pd.date_range("2024-01-01", periods=n, freq="D")
+    close = 100 * np.exp(np.cumsum(rng.normal(0, 0.02, n)))
+    gap = rng.normal(0, 0.03, n) * (rng.random(n) < 0.2)
+    open_ = np.r_[100, close[:-1]] * np.exp(gap)
+    hi = np.maximum(open_, close) * (1 + rng.uniform(0, 0.02, n))
+    lo = np.minimum(open_, close) * (1 - rng.uniform(0, 0.02, n))
+    df = pd.DataFrame({"open": open_, "high": hi, "low": lo, "close": close,
+                       "volume": rng.uniform(50, 2000, n)}, index=idx)
+    sig = pd.DataFrame({"signal": rng.choice([-1, -0.5, 0, 0.5, 1.0], n)}, index=idx)
+    from config import PositionMode
+    for model in (FlatCost(10.0), SpreadCost(10.0, commission_bps=2.0),
+                  SqrtImpactCost(0.1, adv=5e6, commission_bps=1.0)):
+        for extra in ({}, {"stop_loss_pct": 0.02, "take_profit_pct": 0.03,
+                           "close_on_end": True},
+                      {"max_gross_leverage": 0.7},
+                      {"position_mode": PositionMode.ONE_POSITION_ONLY}):
+            cfg = BacktestConfig(initial_capital=100_000.0, cost_model=model,
+                                 volume_limit=0.5, compute_regimes=False, **extra)
+            orig = Backtester._can_use_numba
+            Backtester._can_use_numba = lambda self: False
+            try:
+                s = Backtester(cfg).run(df, sig)
+            finally:
+                Backtester._can_use_numba = orig
+            m = Backtester(cfg).run_multi({"A": df}, {"A": sig})
+            assert m.costs_paid == pytest.approx(s.costs_paid, rel=1e-12), (model, extra)
+            assert m.traded_notional == pytest.approx(s.traded_notional, rel=1e-12)
+            np.testing.assert_allclose(m.equity_curve.values, s.equity_curve.values, rtol=1e-12)
+            assert len(m.trades) == len(s.trades)
+
+
+def test_capped_reduction_inside_the_band_does_not_trade():
+    """Regression guard for run_multi's step-3 skip pass only: short 50
+    shares (-0.5), signal -0.48 (inside the 5 pp band), cap 1 share: no trade
+    on either path. It cannot fail under any change to the fill-step band:
+    for capped (partial) names that test is always False by construction.
+    The discriminating multi-asset case is test_gross_cap_with_a_capped_reduction."""
+    from engine.costs import ZeroCost
+    px, sig = _reduce_case()
+    px = px.assign(volume=[1e6] + [2.0] * 5)
+    sig = sig.assign(signal=[-0.5] + [-0.48] * 5)
+    cfg = BacktestConfig(initial_capital=10_000.0, cost_model=ZeroCost(), volume_limit=0.5,
+                         compute_regimes=False)
+    for r in (Backtester(cfg).run(px, sig), Backtester(cfg).run_multi({"A": px}, {"A": sig})):
+        assert r.open_positions["shares"].iloc[0] == pytest.approx(50.0)
+        assert r.traded_notional == pytest.approx(50 * 100.0)
+
+
+
+def test_gross_cap_with_a_capped_reduction():
+    """Two assets, price 100, capital 10,000, ZeroCost, max_gross_leverage
+    0.6, volume_limit 0.5. A: short 50 shares (-0.5), then signal 0 with a
+    2-share cap -> it can only reach -48 shares (-0.48). B: flat, then
+    signal +1 with ample volume. N-07: A counts at its reachable -0.48, so B
+    gets 0.6 - 0.48 = 0.12 -> 12 shares; gross after the open = 0.60.
+    Old run_multi skipped A's capped fill (band vs the reachable weight):
+    A stayed at -50 while B took 12 shares -> gross 0.62 > cap."""
+    from engine.costs import ZeroCost
+    n = 4
+    idx = pd.date_range("2024-01-01", periods=n, freq="D")
+    a = pd.DataFrame({"open": 100.0, "high": 100.0, "low": 100.0, "close": 100.0,
+                      "volume": [1e6, 4.0, 4.0, 4.0]}, index=idx)
+    b = a.assign(volume=1e6)
+    sa = pd.DataFrame({"signal": [-0.5, 0.0, 0.0, 0.0]}, index=idx)
+    sb = pd.DataFrame({"signal": [0.0, 1.0, 1.0, 1.0]}, index=idx)
+    cfg = BacktestConfig(initial_capital=10_000.0, cost_model=ZeroCost(), volume_limit=0.5,
+                         max_gross_leverage=0.6, compute_regimes=False)
+    fills = []
+    import engine.backtest as eb
+    real = eb._apply_fill
+
+    def spy(pos, target, price, cost, t):
+        fills.append((t, round(pos.holdings, 9), round(target, 9)))
+        return real(pos, target, price, cost, t)
+
+    eb._apply_fill = spy
+    try:
+        Backtester(cfg).run_multi({"A": a, "B": b}, {"A": sa, "B": sb})
+    finally:
+        eb._apply_fill = real
+    at_open2 = [f for f in fills if f[0] == idx[2]]
+    assert sorted(t for _, _, t in at_open2) == pytest.approx([-48.0, 12.0])
+    gross = sum(abs(t) for _, _, t in at_open2) * 100.0 / 10_000.0
+    assert gross <= 0.6 + 1e-12
+
+
+
+def test_one_position_capped_entry_completes_after_a_skip():
+    """B12 cause (c), deterministic. ONE_POSITION_ONLY, price 100, capital
+    10,000, ZeroCost, volume 20 per bar, volume_limit 0.5 -> 10 shares per
+    fill. Signals 1, 0.05, 1, 1, 1, 1, 1:
+    - open 1: target 100 shares, capped to 10 (capped = +1);
+    - open 2: signal 0.05 is same-side -> one-position skip; capped stays +1
+      (single path: `continue` before any reset);
+    - opens 3..6: same-side but completing the capped entry -> +10 each.
+    Holdings 10 + 4 * 10 = 50 shares; traded notional 50 * 100 = 5,000.
+    Old run_multi locked the skipped asset at its exposure, hit the zero-delta
+    branch, reset capped, and stopped at 10 shares (1,000)."""
+    from config import PositionMode
+    n = 7
+    idx = pd.date_range("2024-01-01", periods=n, freq="D")
+    px = pd.DataFrame({"open": 100.0, "high": 100.0, "low": 100.0, "close": 100.0,
+                       "volume": 20.0}, index=idx)
+    sig = pd.DataFrame({"signal": [1.0, 0.05, 1.0, 1.0, 1.0, 1.0, 1.0]}, index=idx)
+    cfg = BacktestConfig(initial_capital=10_000.0, cost_model=ZeroCost(), volume_limit=0.5,
+                         position_mode=PositionMode.ONE_POSITION_ONLY, compute_regimes=False)
+    for r in (Backtester(cfg).run(px, sig), Backtester(cfg).run_multi({"A": px}, {"A": sig})):
+        assert r.open_positions["shares"].iloc[0] == pytest.approx(50.0)
+        assert r.traded_notional == pytest.approx(5_000.0)
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2, 3])
+def test_large_share_counts_match_single(seed):
+    """Condition 2 of the B12 review: at very large share counts (capital
+    1e9, prices ~1e-4 -> ~1e13 shares) a band-locked asset's target,
+    round-tripped as h * open / equity * equity / open, leaves a float
+    residual above the 1e-10 share tolerance; with a matching capped state
+    the fill step traded a phantom micro-fill that the single path's band
+    skip never makes (one extra trade row, equity unaffected). One-asset
+    run_multi must equal the single path, trade count included."""
+    rng = np.random.default_rng(seed)
+    n = 200
+    idx = pd.date_range("2024-01-01", periods=n, freq="D")
+    c = 1e-4 * np.exp(np.cumsum(rng.normal(0, 0.02, n)))
+    o = np.r_[c[0], c[:-1]]
+    px = pd.DataFrame({"open": o, "high": np.maximum(o, c) * 1.01,
+                       "low": np.minimum(o, c) * 0.99, "close": c,
+                       "volume": rng.uniform(1e12, 1e13, n)}, index=idx)
+    sig = pd.DataFrame({"signal": rng.choice([-1.0, -0.6, 0.0, 0.6, 1.0], n)}, index=idx)
+    cfg = BacktestConfig(initial_capital=1e9, cost_model=FlatCost(bps=5.0), volume_limit=0.5,
+                         compute_regimes=False)
+    orig = Backtester._can_use_numba
+    Backtester._can_use_numba = lambda self: False
+    try:
+        s = Backtester(cfg).run(px, sig)
+    finally:
+        Backtester._can_use_numba = orig
+    m = Backtester(cfg).run_multi({"A": px}, {"A": sig})
+    assert len(m.trades) == len(s.trades)
+    np.testing.assert_allclose(m.equity_curve.values, s.equity_curve.values, rtol=1e-12)

@@ -155,38 +155,74 @@ def main(argv: list[str]) -> int:
     after = fingerprint()
 
     changed = sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))
+    return report(rc, changed, verify_markers(sandbox / "markers", sandbox))
 
-    # Marker verification: every recorded platform path must be inside the sandbox.
-    leaks, n_markers, n_settings, n_store = [], 0, 0, 0
-    sb = str(sandbox)
-    for mf in (sandbox / "markers").glob("*.json") if (sandbox / "markers").exists() else []:
-        n_markers += 1
-        m = json.loads(mf.read_text())
-        for k, v in (m.get("settings") or {}).items():
-            n_settings += 1
-            if not str(Path(v).resolve()).startswith(sb):
-                leaks.append(f"pid {m['pid']}: settings.{k} = {v}")
-        store_paths = m.get("runstore_paths", []) + (
-            [m["global_store"]] if m.get("global_store") else [])
-        for db, art in store_paths:
-            n_store += 1
-            # explicit test paths (pytest tmp_path) live under sandbox/tmp too
-            for p in (db, art):
-                if p and not str(Path(p).resolve()).startswith(sb):
-                    leaks.append(f"pid {m['pid']}: RunStore path {p}")
 
+def report(rc: int, changed: list[str], mv: dict) -> int:
+    """Print the verification summary; return 3 on any protected-state change or
+    leak, else the child's exit code."""
+    leaks = mv["leaks"]
     print(f"[safe_pytest] child exit code: {rc}")
-    print(f"[safe_pytest] processes with markers: {n_markers}; settings paths checked: "
-          f"{n_settings}; RunStore paths checked: {n_store}")
+    print(f"[safe_pytest] processes with markers: {mv['verified']}; settings paths checked: "
+          f"{mv['n_settings']}; RunStore paths checked: {mv['n_store']}")
+    print(f"[safe_pytest] unreadable markers: {len(mv['unreadable'])}; incomplete (.tmp) "
+          f"markers: {len(mv['incomplete'])}")
     print(f"[safe_pytest] protected state changed: {changed if changed else 'NONE'}")
     print(f"[safe_pytest] non-sandbox platform paths used: {leaks if leaks else 'NONE'}")
+    if mv["unreadable"] or mv["incomplete"]:
+        # Same information as a missing marker (a process killed before finishing
+        # its record, e.g. by Pool.terminate): unverified, not evidence of a leak.
+        print(f"[safe_pytest] WARNING: unverified processes: unreadable "
+              f"{mv['unreadable']}, incomplete {mv['incomplete']}", file=sys.stderr)
     if changed or leaks:
         print("[safe_pytest] ISOLATION FAILURE", file=sys.stderr)
         return 3
-    if n_markers == 0:
+    if mv["verified"] == 0:
         print("[safe_pytest] WARNING: no process markers recorded; redirection unverified",
               file=sys.stderr)
     return rc
+
+
+def verify_markers(markers_dir: Path, sandbox: Path) -> dict:
+    """Check every readable marker: each recorded platform path must be inside the
+    sandbox. Unreadable ``*.json`` and leftover ``*.json.tmp`` markers are reported
+    separately and never raise."""
+    res = {"verified": 0, "unreadable": [], "incomplete": [], "leaks": [],
+           "n_settings": 0, "n_store": 0}
+    if not markers_dir.exists():
+        return res
+    sb = sandbox.resolve()
+
+    def inside(p: str) -> bool:
+        return Path(p).resolve().is_relative_to(sb)
+
+    res["incomplete"] = sorted(p.name for p in markers_dir.glob("*.json.tmp"))
+    for mf in sorted(markers_dir.glob("*.json")):
+        # Any malformed marker (bad JSON, wrong shape, unresolvable path) is
+        # unreadable; its partial findings are discarded so counts stay consistent.
+        try:
+            m = json.loads(mf.read_text())
+            leaks, n_set, n_st = [], 0, 0
+            for k, v in (m.get("settings") or {}).items():
+                n_set += 1
+                if not inside(v):
+                    leaks.append(f"pid {m.get('pid')}: settings.{k} = {v}")
+            store_paths = m.get("runstore_paths", []) + (
+                [m["global_store"]] if m.get("global_store") else [])
+            for db, art in store_paths:
+                n_st += 1
+                # explicit test paths (pytest tmp_path) live under sandbox/tmp too
+                for p in (db, art):
+                    if p and not inside(p):
+                        leaks.append(f"pid {m.get('pid')}: RunStore path {p}")
+        except (OSError, ValueError, TypeError, AttributeError, RuntimeError):
+            res["unreadable"].append(mf.name)
+            continue
+        res["verified"] += 1
+        res["leaks"] += leaks
+        res["n_settings"] += n_set
+        res["n_store"] += n_st
+    return res
 
 
 if __name__ == "__main__":

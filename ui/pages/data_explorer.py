@@ -25,7 +25,6 @@ def _tf_sort_key(tf: str) -> int:
 def render(tab, ctx: dict) -> None:
     """Render the Data Explorer tab."""
     from data.query.gap_report import INTERVAL_SECONDS, detect_gaps, gap_summary
-    from data.query.loader import list_available, scan_symbol
     from data.research.analytics import (
         drawdown,
         intraday_seasonality,
@@ -37,10 +36,11 @@ def render(tab, ctx: dict) -> None:
     from data.research.multi_timeframe import TIMEFRAME_MAP, load_timeframe
     from data.research.returns import add_returns
     from data.research.sessions import SESSIONS
+    from ui.data_cache import lake_inventory, symbol_bounds
 
     with tab:
         # ── Data selection (in-tab, not sidebar) ────────────────
-        inventory = list_available()
+        inventory = lake_inventory()
         if inventory.is_empty():
             st.info(
                 "No data in the lake yet. Import data with the ingestion CLI first.\n\n"
@@ -73,14 +73,8 @@ def render(tab, ctx: dict) -> None:
                 "Session", ["All"] + list(SESSIONS.keys()), key="de_session",
             )
 
-        # Date range
-        lf_bounds = scan_symbol(source, symbol, "1m")
-        bounds = lf_bounds.select(
-            pl.col("timestamp_utc").min().alias("ts_min"),
-            pl.col("timestamp_utc").max().alias("ts_max"),
-        ).collect()
-        data_min = bounds["ts_min"][0]
-        data_max = bounds["ts_max"][0]
+        # Date range (cached — avoids a Parquet scan per rerun)
+        data_min, data_max = symbol_bounds(source, symbol)
 
         if data_min is not None and data_max is not None:
             default_end = data_max

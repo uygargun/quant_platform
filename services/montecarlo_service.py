@@ -1,12 +1,14 @@
 """MonteCarloService — runs backtest + Monte Carlo simulation."""
 from __future__ import annotations
 
+import numpy as np
+
 from engine import Backtester
 from engine.montecarlo import run_montecarlo
 from models.institutional import TrialAccounting
-from services.config_builder import build_config
-from services.data_service import load_bundle
+from services._base import EngineService
 from storage.integration import auto_persist
+from storage.manifest import capture_data_identity
 from strategy import BaseStrategy
 
 from .requests import MonteCarloRequest
@@ -17,14 +19,11 @@ from .responses import (
 )
 
 
-class MonteCarloService:
+class MonteCarloService(EngineService):
     """Runs a backtest then resamples the equity curve.
 
     CLI -> MonteCarloService -> Engine + montecarlo module.
     """
-
-    def __init__(self, registry) -> None:
-        self._registry = registry
 
     def run(
         self,
@@ -33,27 +32,16 @@ class MonteCarloService:
         overrides: dict[str, type[BaseStrategy]] | None = None,
     ) -> MonteCarloResponse:
         """Execute backtest + Monte Carlo and return a typed response."""
-        strategy_cls = self._registry.resolve(req.strategy_name, overrides=overrides)
-        cfg = build_config(
-            req.capital, req.commission, req.slippage,
-            position_mode=req.position_mode,
-            stop_loss_pct=req.stop_loss_pct,
-            take_profit_pct=req.take_profit_pct,
-            cost_model_type=req.cost_model_type,
-            cost_model_params=req.cost_model_params,
-            risk_manager_params=req.risk_manager_params,
-            risk_free_rate=req.risk_free_rate,
-            close_on_end=req.close_on_end,
-            compute_regimes=req.compute_regimes,
-            volume_limit=req.volume_limit,
-            periods_per_year=req.periods_per_year,
-        )
-
-        bundle = load_bundle(
-            req.data_path,
-            dataset_ref=req.dataset_ref,
-            research_mode=req.research_mode,
-        )
+        # Requests (and API, CLI, UI) give ruin as a positive loss fraction
+        # (0.5 = -50% drawdown); the engine takes the negative drawdown level.
+        if not 0.0 < req.ruin_threshold <= 1.0:
+            raise ValueError(
+                f"ruin_threshold must be a loss fraction in (0, 1] "
+                f"(e.g. 0.5 = -50% drawdown), got {req.ruin_threshold}"
+            )
+        # Hash a plain-file source before it is loaded (N2).
+        data_identity_pre = capture_data_identity(req)
+        strategy_cls, cfg, bundle = self._prepare(req, overrides)
         df = bundle.data
         signals = strategy_cls(req.params)(df)
         result = Backtester(cfg).run(df, signals)
@@ -63,14 +51,14 @@ class MonteCarloService:
             n_paths=req.n_paths,
             method=req.method,
             block_size=req.block_size,
-            ruin_threshold=req.ruin_threshold,
+            ruin_threshold=-req.ruin_threshold,
             seed=req.seed,
         )
 
+        # Medians over paths (A-07): the per-path arrays are unsorted, so
+        # indexing element n // 2 would report one arbitrary path.
         stats = MonteCarloStats(
-            median_final_return=round(
-                float(mc.final_returns[len(mc.final_returns) // 2]), 6,
-            ),
+            median_final_return=round(float(np.median(mc.final_returns)), 6),
             mean_final_return=round(float(mc.final_returns.mean()), 6),
             p5_final_return=round(
                 float(mc.percentiles[5].iloc[-1] / mc.initial_capital - 1), 6,
@@ -78,9 +66,7 @@ class MonteCarloService:
             p95_final_return=round(
                 float(mc.percentiles[95].iloc[-1] / mc.initial_capital - 1), 6,
             ),
-            median_max_drawdown=round(
-                float(mc.max_drawdowns[len(mc.max_drawdowns) // 2]), 6,
-            ),
+            median_max_drawdown=round(float(np.median(mc.max_drawdowns)), 6),
             worst_max_drawdown=round(float(mc.max_drawdowns.min()), 6),
             prob_ruin=round(mc.prob_ruin, 6),
         )
@@ -103,5 +89,8 @@ class MonteCarloService:
                 mc=mc,
             ),
         )
-        response.experiment_id = auto_persist(response)
+        response.experiment_id = auto_persist(
+            response, request=req, config=cfg, overrides_used=bool(overrides),
+            data_identity_pre=data_identity_pre,
+        )
         return response

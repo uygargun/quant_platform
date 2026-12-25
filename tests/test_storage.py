@@ -16,7 +16,9 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+import sqlite3
 import threading
+import time
 
 import numpy as np
 import pandas as pd
@@ -360,6 +362,242 @@ class TestConcurrency:
         store = RunStore(db_path=db)
         total = len(store.query(limit=999))
         assert total == n_threads * n_writes
+        store.close()
+
+
+# ================================================================== #
+#  Cross-process writers (G-05)                                        #
+# ================================================================== #
+
+_SQLITE_CONNECT = sqlite3.connect   # unpatched, for the interfering writer
+
+
+def _interleave_once(conn, trigger, db, sql, args=()):
+    """Run ``sql`` from a second connection when ``conn`` starts ``trigger``.
+
+    This stands in for another process writing at that moment. The second
+    connection waits at most 0.2 s; if the store holds the write lock it is
+    "blocked" and runs later via ``state["pending"]``.
+    """
+    state = {"fired": False, "outcome": None, "rowcount": None,
+             "pending": None, "error": None}
+
+    def other():
+        c = _SQLITE_CONNECT(db, timeout=0.2)
+        try:
+            cur = c.execute(sql, args)
+            c.commit()
+            return cur.rowcount
+        finally:
+            c.close()
+
+    # sqlite3 swallows exceptions raised in a trace callback, so record
+    # them in state["error"] for the test to assert on.
+    def trace(stmt):
+        if state["fired"] or not stmt.lstrip().upper().startswith(trigger):
+            return
+        state["fired"] = True
+        try:
+            state["rowcount"] = other()
+            state["outcome"] = "ran"
+        except sqlite3.OperationalError as e:
+            if "locked" in str(e):
+                state["outcome"] = "blocked"
+                state["pending"] = other
+            else:
+                state["error"] = e
+        except Exception as e:
+            state["error"] = e
+
+    conn.set_trace_callback(trace)
+    return state
+
+
+def _mp_worker(db, wid, n, barrier, q):
+    """Process body: open a fresh shared DB, save n runs, then tag run #1.
+
+    On any error the barrier is aborted, so the other workers stop instead
+    of waiting forever and the test fails promptly.
+    """
+    errors = []
+    try:
+        barrier.wait(timeout=60)
+        store = RunStore(db_path=db)
+        for _ in range(n):
+            store.save(_make_dummy_response(), run_type="backtest",
+                       save_equity=False, save_trades=False)
+        barrier.wait(timeout=60)
+        first = store.query(order="asc", limit=1)[0].run_id
+        for j in range(n):
+            store.add_tags(first, [f"w{wid}_{j}"])
+        store.close()
+    except Exception as e:
+        barrier.abort()
+        errors.append(f"{type(e).__name__}: {e}")
+    q.put(errors)
+
+
+class TestCrossProcess:
+    """G-05. RunStore is shared by the Streamlit UI, the API and CLI runs,
+    which are separate processes. ``_WRITE_LOCK`` is process-local, so
+    cross-process safety rests on SQLite locking alone. Definition: N
+    writers that each add k runs and k distinct tags to one run must leave
+    exactly N*k runs (plus none lost) and N*k tags, with no writer raising.
+    """
+
+    def test_open_waits_for_a_writer_on_a_new_db(self, tmp_path):
+        """A first-time open must wait for another connection's write lock.
+
+        Hand derivation: connection A creates the file in the default
+        rollback-journal mode and holds ``BEGIN IMMEDIATE`` for 0.3 s.
+        Switching to WAL needs that lock. The store's 30 s busy timeout
+        should make the open wait about 0.3 s and then succeed, leaving
+        journal_mode = wal. Before G-05, SQLite did not apply the busy
+        handler to ``PRAGMA journal_mode=WAL``, so the open raised
+        "database is locked" after 0 s. That is the fresh-DB race between
+        two processes.
+        """
+        db = str(tmp_path / "fresh.db")
+        a = sqlite3.connect(db, isolation_level=None, check_same_thread=False)
+        a.execute("CREATE TABLE warmup (x)")
+        a.execute("BEGIN IMMEDIATE")
+        threading.Timer(0.3, lambda: a.execute("COMMIT")).start()
+        t0 = time.monotonic()
+        store = RunStore(db_path=db)
+        waited = time.monotonic() - t0
+        a.close()
+        mode = store._conn.execute("PRAGMA journal_mode").fetchone()[0]
+        store.close()
+        assert mode == "wal"
+        assert waited >= 0.25
+
+    def test_add_tags_keeps_a_concurrent_tag(self, tmp_store, tmp_path):
+        """add_tags must not overwrite a tag another process wrote meanwhile.
+
+        Start: tags = "a". The store adds "b" while another writer appends
+        "other" right when the store issues its UPDATE. Either order of
+        two serialised read-modify-writes gives {a, b, other}. Before
+        G-05 the store read "a" outside any transaction, the other writer
+        committed "a,other", and the store then wrote "a,b": a lost update.
+        """
+        run_id = tmp_store.save(_make_dummy_response(), tags=["a"])
+        db = str(tmp_path / "test.db")
+        state = _interleave_once(
+            tmp_store._conn, "UPDATE RUNS SET TAGS", db,
+            "UPDATE runs SET tags = tags || ',other' WHERE run_id = ?",
+            (run_id,),
+        )
+        tmp_store.add_tags(run_id, ["b"])
+        assert state["fired"] and state["error"] is None
+        if state["pending"]:
+            state["pending"]()
+        assert sorted(tmp_store.get(run_id).tags) == ["a", "b", "other"]
+
+    def test_delete_reports_only_its_own_deletion(self, tmp_store, tmp_path):
+        """delete() returns True only if this call removed the row.
+
+        Another writer deletes the same run as the store issues its DELETE.
+        Exactly one of the two may report a deletion: (store True) +
+        (other rowcount) == 1. Before G-05 the store checked existence
+        outside the transaction, so both reported a deletion (1 + 1).
+        """
+        run_id = tmp_store.save(_make_dummy_response())
+        db = str(tmp_path / "test.db")
+        state = _interleave_once(
+            tmp_store._conn, "DELETE FROM RUNS", db,
+            "DELETE FROM runs WHERE run_id = ?", (run_id,),
+        )
+        deleted = tmp_store.delete(run_id)
+        assert state["fired"] and state["error"] is None
+        if state["pending"]:
+            state["rowcount"] = state["pending"]()
+        assert int(deleted) + state["rowcount"] == 1
+        assert tmp_store.get(run_id) is None
+
+    def test_migration_tolerates_a_concurrent_column_add(
+        self, tmp_path, monkeypatch,
+    ):
+        """Two processes upgrading a pre-``status`` DB must both succeed.
+
+        The store checks ``PRAGMA table_info`` and then ALTERs. If another
+        process adds ``status`` in between, an unprotected ALTER fails
+        with "duplicate column name". The check and the ALTER must happen
+        in one write transaction.
+
+        ``sqlite3.connect`` is patched process-wide for the open only; this
+        test runs no other threads.
+        """
+        import storage.store as store_mod
+
+        db = str(tmp_path / "legacy.db")
+        c = sqlite3.connect(db)
+        c.execute(
+            "CREATE TABLE runs (run_id TEXT PRIMARY KEY, run_type TEXT NOT NULL,"
+            " created_at TEXT NOT NULL, strategy TEXT, data_path TEXT,"
+            " config_json TEXT, config_hash TEXT, params_json TEXT,"
+            " metrics_json TEXT, summary TEXT, extra_json TEXT,"
+            " has_equity INTEGER NOT NULL DEFAULT 0,"
+            " has_trades INTEGER NOT NULL DEFAULT 0, tags TEXT)"
+        )
+        c.execute("PRAGMA journal_mode=WAL")
+        c.commit()
+        c.close()
+
+        states = []
+
+        def connect(*a, **kw):
+            conn = _SQLITE_CONNECT(*a, **kw)
+            states.append(_interleave_once(
+                conn, "ALTER TABLE RUNS ADD COLUMN STATUS", db,
+                "ALTER TABLE runs ADD COLUMN status TEXT NOT NULL "
+                "DEFAULT 'completed'",
+            ))
+            return conn
+
+        monkeypatch.setattr(store_mod.sqlite3, "connect", connect)
+        store = RunStore(db_path=db)
+        monkeypatch.undo()
+        assert states and states[0]["fired"] and states[0]["error"] is None
+        cols = {r[1] for r in store._conn.execute("PRAGMA table_info(runs)")}
+        assert {"status", "manifest_json"} <= cols
+        store.close()
+        RunStore(db_path=db).close()
+
+    def test_processes_lose_no_runs_or_tags(self, tmp_path):
+        """6 spawned processes share one new DB: each opens it at the same
+        moment, saves 10 runs, then adds 10 distinct tags to the first run.
+        Expected: no errors, 60 runs, 60 tags. Before G-05 (measured
+        2026-12-22, 8 processes, 25 saves then 20 tags each): "database
+        is locked" on open in 3/3 trials, and 140 of 160 tags lost in 3/3
+        trials.
+        """
+        import multiprocessing as mp
+
+        ctx = mp.get_context("spawn")
+        db = str(tmp_path / "shared.db")
+        n_proc, n = 6, 10
+        barrier = ctx.Barrier(n_proc)
+        q = ctx.Queue()
+        procs = [ctx.Process(target=_mp_worker, args=(db, w, n, barrier, q),
+                             daemon=True)
+                 for w in range(n_proc)]
+        errors = []
+        try:
+            for p in procs:
+                p.start()
+            for _ in procs:
+                errors += q.get(timeout=90)
+        finally:
+            for p in procs:
+                p.join(timeout=10)
+                if p.is_alive():
+                    p.terminate()
+                    p.join()
+        assert errors == []
+        store = RunStore(db_path=db)
+        runs = store.query(order="asc", limit=999)
+        assert len(runs) == n_proc * n
+        assert len(runs[0].tags) == n_proc * n
         store.close()
 
 

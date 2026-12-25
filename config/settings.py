@@ -51,7 +51,47 @@ class BacktestConfig:
     stop_loss_pct: float | None = None    # e.g. 0.03 = 3% stop
     take_profit_pct: float | None = None  # e.g. 0.05 = 5% TP
 
+    # Rebalance band (B-02): an existing position is only traded toward its
+    # target when |current weight - target weight| exceeds this fraction of
+    # equity; entries, exits and flips always trade. 0 = rebalance every bar.
+    rebalance_band: float = 0.05
+
+    # Financing (B-04): annual rates (365.25-day year). Bars are left-labelled,
+    # so the balance held from open i to open i+1 is charged for that time,
+    # before the fill at open i+1 (the last bar's open-to-close stub is not
+    # charged). Short sale proceeds sit in cash and earn credit_rate (a
+    # full-rebate model). FX swap points are not modelled. 0 = none.
+    # Engine-only for now: not exposed via services/API/CLI/UI.
+    debit_rate: float = 0.0         # on negative cash
+    credit_rate: float = 0.0        # on positive cash
+    short_borrow_rate: float = 0.0  # on short notional (|holdings| * last close)
+    # Optional gross leverage limit: targets are scaled so sum|w| <= this.
+    max_gross_leverage: float | None = None
+
+    # Internal: the model built from commission + slippage when no explicit
+    # cost_model was given. While cost_model IS that object it follows the
+    # rates through dataclasses.replace; any other model passed in is kept
+    # as given (N-06).
+    _rate_cost_model: object = field(default=None, repr=False, compare=False)
+
     def __post_init__(self):
+        import math
+
+        # N-06: pct and bps given together must agree. dataclasses.replace
+        # passes both, so changing one alone used to be ignored silently.
+        for pct, bps in (("commission_pct", "commission_bps"), ("slippage_pct", "slippage_bps")):
+            vp, vb = getattr(self, pct), getattr(self, bps)
+            agree = vp is None or vb is None or math.isclose(vp * 100.0, vb, rel_tol=1e-12,
+                                                             abs_tol=1e-12)
+            if not agree:
+                raise ValueError(
+                    f"{pct}={vp} and {bps}={vb} disagree; pass one of them "
+                    f"(e.g. dataclasses.replace(cfg, {pct}=..., {bps}=None))"
+                )
+        for name in ("stop_loss_pct", "take_profit_pct"):  # N-05
+            v = getattr(self, name)
+            if v is not None and not v > 0:
+                raise ValueError(f"{name} must be > 0 (or None), got {v}")
         # Resolve cost fields: bps overrides pct if explicitly given
         if self.commission_bps is not None:
             self.commission_pct = self.commission_bps / 100.0
@@ -66,11 +106,23 @@ class BacktestConfig:
         self.commission_bps = self.commission_pct * 100.0
         self.slippage_bps = self.slippage_pct * 100.0
 
-        if self.cost_model is None:
+        rate_bps = self.commission_bps + self.slippage_bps
+        from_rates = self.cost_model is None or self.cost_model is self._rate_cost_model
+        if from_rates and (self.cost_model is None or not math.isclose(
+                self.cost_model.bps, rate_bps, rel_tol=1e-12, abs_tol=1e-12)):
             from engine.costs import FlatCost
-            self.cost_model = FlatCost(bps=self.commission_bps + self.slippage_bps)
+            self.cost_model = FlatCost(bps=rate_bps)
+        self._rate_cost_model = self.cost_model if from_rates else None
         if isinstance(self.position_mode, str):
             self.position_mode = PositionMode(self.position_mode)
+        if not self.rebalance_band >= 0:
+            raise ValueError(f"rebalance_band must be >= 0, got {self.rebalance_band}")
+        for name in ("debit_rate", "credit_rate", "short_borrow_rate"):
+            if not getattr(self, name) >= 0:
+                raise ValueError(f"{name} must be >= 0, got {getattr(self, name)}")
+        if self.max_gross_leverage is not None and not self.max_gross_leverage > 0:
+            raise ValueError(
+                f"max_gross_leverage must be > 0 or None, got {self.max_gross_leverage}")
 
 
 @dataclass

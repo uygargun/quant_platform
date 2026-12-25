@@ -3,7 +3,7 @@
 Generates higher timeframes from 1-minute base data with:
 - Correct OHLCV aggregation (first open, max high, min low, last close, sum volume)
 - UTC timezone safety
-- Session-aware gap handling (does not merge bars across market gaps)
+- Exactly one bar per window, aggregated across intra-window gaps
 - On-disk parquet cache in gold layer (separate from source 1m data in raw layer)
 - Lazy evaluation where possible
 
@@ -53,9 +53,9 @@ TIMEFRAME_SECONDS: dict[str, int] = {
     "1d": 86400, "3d": 259200, "1w": 604800,
 }
 
-# Max allowed gap per base timeframe before we consider it a market closure.
-# If there's a gap > this threshold, we don't merge bars across it.
-# Default: 5× the base bar duration (e.g. 5m gap for 1m bars).
+# Gap thresholds per base timeframe. No longer used by resample_market_aware
+# (splitting windows at gaps produced duplicate-timestamp fragments, A-03);
+# kept so existing imports keep working.
 _MAX_GAP_OVERRIDES: dict[str, int] = {
     "1m": 300,       # 5 minutes
     "5m": 1500,      # 25 minutes
@@ -82,18 +82,20 @@ def resample_market_aware(
     ts_col: str = "timestamp_utc",
     base_timeframe: str = "1m",
 ) -> pl.DataFrame:
-    """Resample OHLCV data to a higher timeframe, respecting market gaps.
+    """Resample OHLCV data to a higher timeframe.
 
-    Bars that span a gap larger than the threshold for `base_timeframe`
-    in the source data are excluded.  This prevents merging bars from
-    before/after a weekend or session break.
+    Exactly one bar per target window [s, s + timeframe): open = first,
+    high = max, low = min, close = last, volume = sum over all source bars
+    in the window, including across intra-window gaps (A-03: splitting at gaps
+    emitted fragments sharing one timestamp). Windows with no source data are
+    absent. Windows are anchored at UTC (see B-13 for FX session anchors).
 
     Args:
         df: Source OHLCV DataFrame (must be sorted by timestamp)
         timeframe: Target timeframe (e.g. "5m", "1h", "4h", "1d")
         ts_col: Timestamp column name
         base_timeframe: Timeframe of the input data (default "1m").
-            Controls the gap detection threshold.
+            Kept for API compatibility; no longer affects the result.
 
     Returns:
         Resampled DataFrame with columns:
@@ -106,22 +108,6 @@ def resample_market_aware(
         )
 
     df = df.sort(ts_col)
-
-    gap_threshold = _max_gap_for_timeframe(base_timeframe)
-
-    # Mark gaps: compute time difference between consecutive bars.
-    # If gap > threshold, assign a new "session group" so that
-    # group_by_dynamic doesn't merge across the gap.
-    df = df.with_columns(
-        (
-            (pl.col(ts_col) - pl.col(ts_col).shift(1))
-            .dt.total_seconds()
-            .fill_null(0)
-            > gap_threshold
-        )
-        .cum_sum()
-        .alias("_session_group")
-    )
 
     aggs = [
         pl.col("open").first().alias("open"),
@@ -136,11 +122,9 @@ def resample_market_aware(
         if meta_col in df.columns:
             aggs.append(pl.col(meta_col).first().alias(meta_col))
 
-    # Resample within each session group to avoid merging across gaps
     result = (
-        df.group_by_dynamic(ts_col, every=TIMEFRAME_MAP[timeframe], group_by="_session_group")
+        df.group_by_dynamic(ts_col, every=TIMEFRAME_MAP[timeframe])
         .agg(aggs)
-        .drop("_session_group")
         .sort(ts_col)
     )
 
@@ -394,7 +378,6 @@ def load_timeframe(
     end: str | datetime | None = None,
     raw_dir: Path | None = None,
     gold_dir: Path | None = None,
-    snapshot: str | None = None,
 ) -> pl.DataFrame:
     """Load a timeframe — uses cache if available, else resamples on-the-fly.
 
@@ -411,9 +394,11 @@ def load_timeframe(
         end: Optional end (ISO string or datetime)
         raw_dir: Source data directory (defaults to settings.raw_dir)
         gold_dir: Derived cache directory (defaults to settings.gold_dir)
-        snapshot: Optional snapshot tag (e.g. "latest" or "2026-05-17").
-            When provided, loads data from the catalog generation tagged
-            with this snapshot. "latest" uses the most recent generation.
+
+    Catalog snapshots are loaded only through a DatasetRef
+    (``services.data_service.load_bundle``), which names the layer and
+    verifies hashes; this loader has no snapshot path (B9c, user decision
+    2026-12-21: never infer the layer from the timeframe).
 
     Returns:
         DataFrame with OHLCV data at the requested timeframe.
@@ -421,31 +406,23 @@ def load_timeframe(
     raw = raw_dir or settings.raw_dir
     gold = gold_dir or settings.gold_dir
 
-    # Parse date strings
+    # Parse date strings. A date-only end includes the whole day (D-03).
+    from data.query.loader import end_filter
+    end_expr = end_filter(end)
     if isinstance(start, str):
         start = datetime.fromisoformat(start)
-    if isinstance(end, str):
-        end = datetime.fromisoformat(end)
 
     # Normalize timezone
     if start and start.tzinfo is None:
         start = start.replace(tzinfo=UTC)
-    if end and end.tzinfo is None:
-        end = end.replace(tzinfo=UTC)
-
-    # Snapshot resolution: load from catalog-tracked generation
-    if snapshot:
-        return _load_from_snapshot(
-            source, symbol, timeframe, start, end, snapshot
-        )
 
     # 1m: just load raw data
     if timeframe == "1m":
         lf = scan_symbol(source, symbol, "1m", raw)
         if start:
             lf = lf.filter(pl.col("timestamp_utc") >= start)
-        if end:
-            lf = lf.filter(pl.col("timestamp_utc") <= end)
+        if end_expr is not None:
+            lf = lf.filter(end_expr)
         return lf.collect()
 
     # Check for cached version in gold layer (invalidate if 1m source has changed)
@@ -456,8 +433,8 @@ def load_timeframe(
         if lf is not None:
             if start:
                 lf = lf.filter(pl.col("timestamp_utc") >= start)
-            if end:
-                lf = lf.filter(pl.col("timestamp_utc") <= end)
+            if end_expr is not None:
+                lf = lf.filter(end_expr)
             return lf.collect()
 
     # Fallback: resample on-the-fly from 1m
@@ -468,71 +445,11 @@ def load_timeframe(
     lf_1m = scan_symbol(source, symbol, "1m", raw)
     if start:
         lf_1m = lf_1m.filter(pl.col("timestamp_utc") >= start)
-    if end:
-        lf_1m = lf_1m.filter(pl.col("timestamp_utc") <= end)
+    if end_expr is not None:
+        lf_1m = lf_1m.filter(end_expr)
 
     df_1m = lf_1m.collect()
     if df_1m.is_empty():
         return pl.DataFrame()
 
     return resample_market_aware(df_1m, timeframe)
-
-
-def _load_from_snapshot(
-    source: str,
-    symbol: str,
-    timeframe: str,
-    start: datetime | None,
-    end: datetime | None,
-    snapshot: str,
-) -> pl.DataFrame:
-    """Load data from a catalog-tracked snapshot generation.
-
-    Resolves the snapshot tag to a generation, finds associated partition
-    files, and loads them with optional date filtering.
-    """
-    from pathlib import Path as _Path
-
-    from data.catalog.db import Catalog
-
-    catalog = Catalog()
-    try:
-        # Resolve snapshot tag
-        tag = None if snapshot == "latest" else snapshot
-        layer = "gold" if timeframe != "1m" else "silver"
-
-        gen = catalog.latest_generation(
-            source, symbol, timeframe, layer, snapshot_tag=tag
-        )
-        if gen is None:
-            log.warning(
-                "multi_tf.snapshot_not_found",
-                source=source, symbol=symbol, timeframe=timeframe,
-                snapshot=snapshot,
-            )
-            return pl.DataFrame()
-
-        # Get all partitions for this generation
-        datasets = catalog.list_datasets(generation_id=gen["id"])
-        if not datasets:
-            return pl.DataFrame()
-
-        # Load partition files via single lazy scan (avoids N eager reads)
-        files = [
-            _Path(ds["partition_path"])
-            for ds in datasets
-            if _Path(ds["partition_path"]).exists()
-        ]
-        if not files:
-            return pl.DataFrame()
-
-        result = pl.scan_parquet(files).sort("timestamp_utc").collect()
-
-        if start:
-            result = result.filter(pl.col("timestamp_utc") >= start)
-        if end:
-            result = result.filter(pl.col("timestamp_utc") <= end)
-
-        return result
-    finally:
-        catalog.close()

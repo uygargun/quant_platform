@@ -1,12 +1,16 @@
 """ResearchService — automated strategy research pipeline."""
 from __future__ import annotations
 
+from engine.backtest import config_data_requirements
+from indicators.pool import eligible_pool
+from models.data_requirements import check_requirements
 from models.institutional import ValidationConfig
 from research.generator import StrategyGenerator
 from research.pipeline import ResearchPipeline
-from services.config_builder import build_config
+from services.config_builder import build_config, ensure_supported_execution_model
 from services.data_service import load_bundle
 from storage.integration import auto_persist
+from storage.manifest import capture_data_identity
 
 from .requests import ResearchConfig
 from .responses import (
@@ -24,6 +28,7 @@ class ResearchService:
 
     def run(self, cfg: ResearchConfig) -> ResearchResponse:
         """Execute the research pipeline and return a typed response."""
+        ensure_supported_execution_model(cfg.execution_model)
         bt_cfg = build_config(
             cfg.capital, cfg.commission, cfg.slippage,
             position_mode=cfg.position_mode,
@@ -38,6 +43,8 @@ class ResearchService:
             volume_limit=cfg.volume_limit,
             periods_per_year=cfg.periods_per_year,
         )
+        # Hash a plain-file source before it is loaded (N2).
+        data_identity_pre = capture_data_identity(cfg)
         bundle = load_bundle(
             cfg.data_path,
             dataset_ref=cfg.dataset_ref,
@@ -46,7 +53,14 @@ class ResearchService:
         df = bundle.data
         validation_config = ValidationConfig.from_dict(cfg.validation_config)
 
+        # A-new-1: engine features and the indicator pool must fit the data.
+        check_requirements(config_data_requirements(bt_cfg), bundle.capabilities)
+        pool = eligible_pool(bundle.capabilities)
+        dataset_lineage = {**(bundle.dataset_lineage or {}),
+                           "indicator_pool": [ind.name for ind in pool]}
+
         gen = StrategyGenerator(
+            pool=pool,
             min_k=cfg.min_indicators,
             max_k=cfg.max_indicators,
             corr_threshold=cfg.indicator_corr,
@@ -77,10 +91,12 @@ class ResearchService:
                 indicator_names=list(t.indicator_names),
                 best_params=t.best_params,
                 sharpe=round(t.sharpe, 4),
-                deflated_sharpe=round(t.deflated_sharpe, 4),
-                robustness=round(t.robustness, 2),
+                deflated_sharpe=_round(t.deflated_sharpe, 4),
+                robustness=_round(t.robustness, 2),
                 decision=t.decision,
                 is_holdout=t.is_holdout,
+                pipeline_deflated_sharpe=_round(t.pipeline_deflated_sharpe, 4),
+                holdout_sharpe=_round((t.holdout_metrics or {}).get("sharpe"), 4),
             )
             for t in result.selected
         ]
@@ -96,12 +112,19 @@ class ResearchService:
             selected_count=len(result.selected),
             failed_count=len(result.failures),
             selected=selected_details,
-            dataset_lineage=bundle.dataset_lineage,
+            dataset_lineage=dataset_lineage,
             validation_report=result.validation_report,
             trial_accounting=result.trial_accounting.to_dict(),
             lineage_status=bundle.lineage_status,
             approval_eligible=bundle.approval_eligible and cfg.research_mode,
             internals=ResearchInternals(research_result=result),
         )
-        response.experiment_id = auto_persist(response)
+        response.experiment_id = auto_persist(
+            response, request=cfg, config=bt_cfg, data_identity_pre=data_identity_pre,
+        )
         return response
+
+
+def _round(x, nd: int):
+    """Round, keeping None (not computed / not tested) as None (N-01)."""
+    return None if x is None else round(float(x), nd)

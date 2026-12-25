@@ -111,7 +111,7 @@ def heatmap_chart(
 def robustness_bar_chart(sorted_selected: list[dict]) -> go.Figure:
     """Horizontal bar chart of robustness scores for selected strategies."""
     names = [f"Trial {s['trial_id']}" for s in sorted_selected]
-    robustness_vals = [s["robustness"] for s in sorted_selected]
+    robustness_vals = [s["robustness"] or 0.0 for s in sorted_selected]   # None = not tested
     colors = [
         "#238636" if s["decision"] == "APPROVED"
         else "#da3633" if s["decision"] == "REJECTED"
@@ -122,7 +122,8 @@ def robustness_bar_chart(sorted_selected: list[dict]) -> go.Figure:
     fig.add_trace(go.Bar(
         x=names, y=robustness_vals,
         marker_color=colors,
-        text=[f"{v:.0f}" for v in robustness_vals],
+        text=["n/a" if s["robustness"] is None else f"{s['robustness']:.0f}"
+              for s in sorted_selected],
         textposition="outside",
         hovertemplate="%{x}: %{y:.1f}/100<extra></extra>",
     ))

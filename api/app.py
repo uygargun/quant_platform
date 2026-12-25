@@ -9,6 +9,8 @@ Architecture:
 from __future__ import annotations
 
 import asyncio
+import logging
+import os
 from functools import partial
 
 from fastapi import FastAPI, HTTPException
@@ -27,6 +29,7 @@ from api.schemas import (
     RunRecordOut,
     StrategyInfo,
 )
+from engine.notices import BACKTEST_NOTICE_IDS, RESEARCH_NOTICE_IDS, research_notices
 from services import (
     STRATEGIES,
     BacktestService,
@@ -67,6 +70,62 @@ app = FastAPI(
 )
 
 
+_DATA_SUFFIXES = frozenset({".csv", ".parquet"})
+
+
+@app.on_event("startup")
+async def _log_data_roots() -> None:
+    """A-30: the effective data roots depend on the working directory at
+    import; log them so a server started elsewhere is visible."""
+    from config.platform import platform_settings
+    logging.getLogger(__name__).info(
+        "API data roots: %s", [str(p) for p in platform_settings.api_data_roots])
+
+
+def _check_data_path(data_path: str | None, dataset_ref) -> None:
+    """A-30: validate a request's data source before anything is opened.
+
+    - No data_path and no dataset_ref -> 422 (``Path("")`` is the cwd, which
+      used to fail as a 500 IsADirectoryError).
+    - ``lake://`` URIs are resolved inside the lake by the data service.
+    - Any other path must resolve (symlinks followed) inside one of
+      ``platform_settings.api_data_roots`` -> otherwise 403, so the API is
+      not an arbitrary file-read surface; it must be a .csv / .parquet file
+      (422 otherwise, also for directories and NUL bytes). Missing files are
+      left to the data service (404). Roots, like every platform path, are
+      anchored to the working directory at import: start the API from the
+      repo, or set QD_API_DATA_ROOTS (a JSON list) explicitly.
+    """
+    from config.platform import platform_settings
+
+    if not data_path:
+        if dataset_ref is None:
+            raise HTTPException(status_code=422, detail="data_path or dataset_ref is required")
+        return
+    if data_path.startswith("lake://"):
+        return
+    if "\x00" in data_path:
+        raise HTTPException(status_code=422, detail="data_path contains a NUL byte")
+    real = os.path.realpath(data_path)
+    inside = False
+    for root in platform_settings.api_data_roots:
+        r = os.path.realpath(root)
+        try:
+            inside = os.path.commonpath([real, r]) == r
+        except ValueError:        # different drives (Windows)
+            inside = False
+        if inside:
+            break
+    if not inside:
+        raise HTTPException(status_code=403,
+                            detail="data_path is outside the allowed data roots")
+    if os.path.splitext(real)[1].lower() not in _DATA_SUFFIXES:
+        raise HTTPException(status_code=422,
+                            detail=f"data_path must be one of {sorted(_DATA_SUFFIXES)} files")
+    if os.path.exists(real) and not os.path.isfile(real):
+        raise HTTPException(status_code=422, detail="data_path is not a file")
+
+
 async def _run_in_thread(fn, *args, **kwargs):
     """Run a blocking service call in a thread so the event loop stays free."""
     loop = asyncio.get_running_loop()
@@ -79,6 +138,21 @@ def _to_api_dict(response) -> dict:
     Calls ``.to_dict()`` which excludes the non-serializable internals field.
     """
     return response.to_dict()
+
+
+def _with_notices(out: dict, ids) -> dict:
+    """R1: attach informational limitation notices (engine.notices) as
+    ``validation_report["research_notices"]``.
+
+    Purely additive: a new validation_report dict is built (the service's own
+    dict is never mutated) and no other key is touched. A missing report is
+    replaced by a dict holding only the notices. The key is nested inside
+    ``validation_report`` (declared ``dict[str, Any] | None``), so the public
+    response schemas and the OpenAPI document are unchanged.
+    """
+    vr = out.get("validation_report")
+    out["validation_report"] = {**(vr or {}), "research_notices": research_notices(*ids)}
+    return out
 
 
 # ─── Endpoints ─────────────────────────────────────────────────────────
@@ -98,6 +172,7 @@ async def get_strategies():
     summary="Run a single backtest",
 )
 async def run_backtest(body: BacktestIn):
+    _check_data_path(body.data_path, body.dataset_ref)
     req = BacktestRequest(
         strategy_name=body.strategy_name,
         data_path=body.data_path,
@@ -107,9 +182,6 @@ async def run_backtest(body: BacktestIn):
         slippage=body.slippage,
         validate=body.run_validation,
         dataset_ref=body.dataset_ref.model_dump() if body.dataset_ref else None,
-        validation_config=(
-            body.validation_config.model_dump() if body.validation_config else None
-        ),
         execution_model=body.execution_model.model_dump() if body.execution_model else None,
         research_mode=body.research_mode,
     )
@@ -119,7 +191,10 @@ async def run_backtest(body: BacktestIn):
         raise HTTPException(status_code=422, detail=str(e)) from e
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
-    return _to_api_dict(result)
+    out = _to_api_dict(result)
+    if out.get("validation") is not None:      # validation ran -> a decision exists
+        out = _with_notices(out, BACKTEST_NOTICE_IDS)
+    return out
 
 
 @app.post(
@@ -128,6 +203,7 @@ async def run_backtest(body: BacktestIn):
     summary="Run backtest + Monte Carlo simulation",
 )
 async def run_montecarlo(body: MonteCarloIn):
+    _check_data_path(body.data_path, body.dataset_ref)
     req = MonteCarloRequest(
         strategy_name=body.strategy_name,
         data_path=body.data_path,
@@ -159,6 +235,7 @@ async def run_montecarlo(body: MonteCarloIn):
     summary="Grid-search parameter optimization",
 )
 async def run_optimization(body: OptimizationIn):
+    _check_data_path(body.data_path, body.dataset_ref)
     req = OptimizationRequest(
         strategy_name=body.strategy_name,
         data_path=body.data_path,
@@ -171,9 +248,6 @@ async def run_optimization(body: OptimizationIn):
         n_jobs=body.n_jobs,
         top=body.top,
         dataset_ref=body.dataset_ref.model_dump() if body.dataset_ref else None,
-        validation_config=(
-            body.validation_config.model_dump() if body.validation_config else None
-        ),
         execution_model=body.execution_model.model_dump() if body.execution_model else None,
         research_mode=body.research_mode,
         manual_reruns=body.manual_reruns,
@@ -196,6 +270,7 @@ async def run_optimization(body: OptimizationIn):
     summary="Bayesian (Optuna) parameter optimization",
 )
 async def run_bayesian_optimization(body: BayesianOptimizationIn):
+    _check_data_path(body.data_path, body.dataset_ref)
     req = BayesianOptimizationRequest(
         strategy_name=body.strategy_name,
         data_path=body.data_path,
@@ -213,9 +288,6 @@ async def run_bayesian_optimization(body: BayesianOptimizationIn):
         top=body.top,
         seed=body.seed,
         dataset_ref=body.dataset_ref.model_dump() if body.dataset_ref else None,
-        validation_config=(
-            body.validation_config.model_dump() if body.validation_config else None
-        ),
         execution_model=body.execution_model.model_dump() if body.execution_model else None,
         research_mode=body.research_mode,
         manual_reruns=body.manual_reruns,
@@ -239,6 +311,7 @@ async def run_bayesian_optimization(body: BayesianOptimizationIn):
     summary="Automated strategy research pipeline",
 )
 async def run_research(body: ResearchIn):
+    _check_data_path(body.data_path, body.dataset_ref)
     cfg = ResearchConfig(
         data_path=body.data_path,
         capital=body.capital,
@@ -265,7 +338,9 @@ async def run_research(body: ResearchIn):
         result = await _run_in_thread(_research_svc.run, cfg)
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail=str(e)) from e
-    return _to_api_dict(result)
+    except ValueError as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
+    return _with_notices(_to_api_dict(result), RESEARCH_NOTICE_IDS)
 
 
 # ─── History endpoints ────────────────────────────────────────────────

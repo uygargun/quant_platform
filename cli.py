@@ -67,8 +67,8 @@ def _build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  qp run sma_cross data/sample.csv --validate
-  qp optimize sma_cross data/sample.csv --grid fast=5,10,20 --grid slow=20,40,60
+  qp run sma_cross data/btc_daily_2025.csv --validate
+  qp optimize sma_cross data/btc_daily_2025.csv --grid fast=5,10,20 --grid slow=20,40,60
   qp download --source dukascopy --symbols EURUSD --start 2024-01-01 --end 2024-01-31
   qp import-histdata --symbol EURUSD --input data/downloads/histdata/
   qp lake-summary
