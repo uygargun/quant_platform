@@ -17,6 +17,7 @@
 | `position_mode` | str | "pyramiding" | Position management mode |
 | `stop_loss_pct` | float | None | Intrabar stop-loss threshold (e.g., 0.03 = 3%) |
 | `take_profit_pct` | float | None | Intrabar take-profit threshold (e.g., 0.05 = 5%) |
+| `rebalance_band` | float | 0.05 | Rebalance band: an existing position is traded toward its target only when its weight drifts from the target by more than this fraction of equity; entries, exits and flips always trade. 0 = rebalance every bar; must be ≥ 0. Applies to single- and multi-asset runs; Python API only |
 
 ## Position Modes
 

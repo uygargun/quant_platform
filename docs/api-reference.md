@@ -163,15 +163,30 @@ interactive chart's approval badge carries the marker `uncalibrated (C-07)`.
 
 List persisted runs.
 
-Query parameters: `run_type`, `strategy`, `limit` (default 50).
+Query parameters: `run_type`, `strategy`, `limit` (default 50). Returns an
+empty list when persistence is disabled.
 
 #### `GET /history/{run_id}`
 
 Get a single persisted run with metrics and metadata.
 
+- 404 `Run <run_id> not found`: no stored run has this id. The id is looked
+  up as given; there is no format check.
+- 503 `Persistence disabled`: the run store is not available.
+
 #### `DELETE /history/{run_id}`
 
-Delete a persisted run and its artifacts.
+Delete a persisted run and its artifacts. Returns `{"deleted": "<run_id>"}`.
+
+- 404 `Run <run_id> not found`: no run was deleted. This includes any id that
+  is not the format `save()` creates (16 lowercase hex characters): such an
+  id is refused without touching the database or any file, even if a row
+  with that id exists.
+- 503 `Persistence disabled`: the run store is not available.
+
+Only the run's own artifact files (`<run_id>_equity` and `<run_id>_trades`,
+`.parquet` or `.csv`, directly in the artifact directory) are removed; an
+artifact that is a symlink loses only the link, never its target.
 
 ## CLI Commands
 

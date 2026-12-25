@@ -15,8 +15,65 @@
   may remain in the cache. Earlier symbols keep their data and watermarks (which
   may include cached or previously written data of unknown verification
   status).
-- Verification: full isolated test suite 2,666 passed, 1 skipped, 0 failed;
-  `ruff check .` clean; API contract (OpenAPI) unchanged.
+- Verification (PR #13 head `38290cc`, isolated runner, macOS): 2,605 passed,
+  1 skipped, 1 xfailed; `ruff check .` clean. The xfail is strict and
+  documents open defect M3: in a Dukascopy downloader test
+  (`tests/data_layer/test_dukascopy_parsing.py`), timezone-aware, non-UTC
+  start/end values are not converted to UTC when the downloader builds its
+  hour range. The API contract changed relative to `main`; see Security and
+  "Changed relative to `main`" below.
+
+### Security
+
+- API data paths (A-30): before a run starts, the run endpoints check that a
+  `data_path` resolves, symlinks followed, inside `QD_API_DATA_ROOTS` (a JSON
+  list; default `data/`, relative to the server's working directory at
+  start-up) and is a `.csv` or `.parquet` file. Otherwise they return 403
+  (outside the roots) or 422 (another file type, a directory, a NUL byte, or
+  neither `data_path` nor `dataset_ref`). `lake://` URIs are resolved inside
+  the lake. `main` had no such check.
+- The containment test in `api/app.py` now uses a realpath plus
+  separator-terminated prefix comparison instead of `os.path.commonpath`, the
+  form CodeQL recognises as a path-injection sanitiser. On POSIX, accepted and
+  rejected paths, status codes, messages and validation order are unchanged.
+- Run store artifacts (`storage/store.py`): every place the run store builds
+  an artifact file path from a `run_id` (loading equity or trades, saving,
+  deleting) first requires the format `save()` creates (16 lowercase hex
+  characters). Loading returns nothing for any other id, and refuses a file
+  whose resolved path lies outside the artifact directory when it is
+  checked; a symlink in that directory that points to another run's artifact
+  inside it is still followed, and hard links cannot be detected from paths.
+  Saving raises if the target path resolves outside the artifact directory.
+- `DELETE /history/{run_id}` (`RunStore.delete`) refuses an id that does not
+  match `save()`'s format: it returns 404 without touching the database or
+  any file, even if a (tampered) row with that id exists. For a valid id it
+  removes the run's own artifact entries; an artifact that is a symlink loses
+  only the link, never its target. `GET /history/{run_id}` (`RunStore.get`)
+  does not check the format: it looks the id up in the database as given and
+  returns 404 only if no stored run has that id. It reads no artifact files.
+- Not addressed: all of these checks are check-then-use. The API validates the
+  resolved path, but the services later open the original path string, and
+  the run store checks an artifact path before it opens, writes or unlinks
+  it. Someone who can replace entries inside an API data root or the
+  artifact directory between the check and the use is not stopped. When a
+  CSV lacks the expected columns, the 422 error lists its first line as the
+  column names.
+- These changes were verified on POSIX only (macOS locally, Linux in CI).
+  Windows and real concurrent races were not tested.
+
+### Changed relative to `main`
+
+- API `commission` and `slippage` are percent of notional (0.05 = 5 bps),
+  with defaults 0.05 and 0.02 and a maximum of 5. On `main` the defaults were
+  5.0 and 2.0, labelled bps but applied as percent (5% and 2%), so default
+  API costs are now 100x lower.
+- API requests: `dataset_ref.layer` is required (no `"silver"` default);
+  `validation_config` was removed from the request models; `data_path` may be
+  omitted when `dataset_ref` is given.
+- `BacktestConfig.rebalance_band` (new, default 0.05; see
+  [Parameters](docs/parameters.md)) holds an existing position until its
+  weight drifts by more than 5% of equity, so results for continuously
+  varying signals differ from `main`. `rebalance_band=0.0` rebalances every bar.
 
 ### Deprecated
 
@@ -34,8 +91,8 @@
 - Requests whose `execution_model` is not the default next-open model (any
   other `name`, or non-empty `params`) are rejected with `ValueError` before
   the dataset is loaded or any backtest runs, so nothing is saved; the API
-  returns HTTP 422. Versions before 0.1.0 accepted and silently ignored such
-  values. 0.1.0 already rejected them, but its notes did not say so.
+  returns HTTP 422. On `main` before this change (`92fc651`, whose package
+  version is also 0.1.0), such values were accepted and silently ignored.
 
 ### Still applies
 
@@ -48,8 +105,12 @@
 - Tick-to-bar aggregation, the bid/ask choice and DST handling remain
   unverified (G-04). Download-robustness fixes and offline G-04 verification
   are not part of this change.
-- The 0.1.0 notes below describe that release as shipped; their statement that
-  SSL verification is off by default applied to 0.1.0.
+- The 0.1.0 notes below describe a release prepared locally on 2026-12-24.
+  It was not published on `main`: `main` (`92fc651`) has neither these notes
+  nor several features they describe (for example `qp reproduce`), and its
+  package version string is already 0.1.0. Their statement that SSL
+  verification is off by default applied to that release. Their test counts
+  and "API contract unchanged" refer to that local baseline, not to `main`.
 
 ## 0.1.0 — First usable research release (2026-12-24)
 
