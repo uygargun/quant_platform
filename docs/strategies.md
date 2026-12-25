@@ -23,8 +23,8 @@ Trend-following strategy based on Simple Moving Average crossover.
 ```python
 from strategy import SMACross
 
-strategy = SMACross(fast=10, slow=30)
-signals = strategy.generate(prices)
+strategy = SMACross({"fast": 10, "slow": 30})
+signals = strategy(prices)  # or strategy.generate_signals(prices)
 ```
 
 ## RSI
@@ -46,8 +46,8 @@ Mean-reversion strategy based on Relative Strength Index.
 ```python
 from strategy import RSI
 
-strategy = RSI(period=14, oversold=25, overbought=75)
-signals = strategy.generate(prices)
+strategy = RSI({"period": 14, "oversold": 25, "overbought": 75})
+signals = strategy(prices)  # or strategy.generate_signals(prices)
 ```
 
 ## Donchian Breakout
@@ -69,8 +69,8 @@ The first `period` bars produce zero signal (warmup).
 ```python
 from strategy import DonchianBreakout
 
-strategy = DonchianBreakout(period=30)
-signals = strategy.generate(prices)
+strategy = DonchianBreakout({"period": 30})
+signals = strategy(prices)  # or strategy.generate_signals(prices)
 ```
 
 ## Z-Score Mean Reversion
@@ -96,8 +96,8 @@ The first `lookback` bars produce zero signal (warmup).
 ```python
 from strategy import ZScoreMeanReversion
 
-strategy = ZScoreMeanReversion(lookback=30, entry_z=2.5, exit_z=0.3)
-signals = strategy.generate(prices)
+strategy = ZScoreMeanReversion({"lookback": 30, "entry_z": 2.5, "exit_z": 0.3})
+signals = strategy(prices)  # or strategy.generate_signals(prices)
 ```
 
 ## Indicator Combo
@@ -127,5 +127,5 @@ from strategy import IndicatorComboStrategy
 # Bind indicators to strategy
 StrategyClass = IndicatorComboStrategy.bind([SMACrossover(), RSIIndicator()])
 strategy = StrategyClass({"sma_crossover__fast": 10, "w__rsi": 1.5})
-signals = strategy.generate(prices)
+signals = strategy(prices)  # or strategy.generate_signals(prices)
 ```

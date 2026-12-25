@@ -34,10 +34,10 @@ qp --help
 Common commands:
 
 ```bash
-pytest
+python .claude/skills/quant-verify/scripts/safe_pytest.py -q   # never bare pytest
 ruff check .
 qp dashboard
-qp run sma_cross data/sample_btc.csv --validate
+qp run sma_cross data/btc_daily_2025.csv --validate
 qp download --source dukascopy --symbols EURUSD --start 2024-01-01 --end 2024-03-31
 ```
 
@@ -65,20 +65,29 @@ qp download --source dukascopy --symbols EURUSD --start 2024-01-01 --end 2024-03
 
 - Storage uses raw/silver/gold layers under `data/`.
 - Parquet paths are Hive-partitioned by source, symbol, timeframe, year, and month.
-- Writes are intended to be atomic and cataloged; preserve metadata, lineage, and idempotency behavior.
+- `ParquetStore` partition writes are atomic (temp file + `os.replace`). Catalog registration currently applies only to the gold resample cache written by `data/research/multi_timeframe.py`; bootstrap imports (`data/bootstrap/base.py`) and downloads (`data/ingestion/cli.py`) write uncatalogued Parquet. Preserve metadata, lineage, and idempotency behavior.
 - Data code uses Polars and lazy scans where possible.
 - The ruff config excludes `data/`, partly because it contains data directories as well as Python modules.
 
 ## Testing And Validation
 
-Run the focused test file for the area you changed, then broaden when touching shared behavior:
+Run the focused test file for the area you changed, then broaden when touching shared behavior.
+Never run bare `pytest`, `pytest -q` or `python -m pytest` in this repository; always use the
+isolated runner, which on macOS kernel-blocks writes to `data/` and `storage/` and redirects the
+catalog, lake and run store to a temporary directory:
 
 ```bash
-pytest tests/test_backtest.py
-pytest tests/test_services.py
-pytest tests/data_layer
-pytest
+S=.claude/skills/quant-verify/scripts
+python $S/safe_pytest.py tests/test_backtest.py -q
+python $S/safe_pytest.py tests/test_services.py -q
+python $S/safe_pytest.py tests/data_layer -q
+python $S/safe_pytest.py -q                      # full suite
+python $S/safe_pytest.py --run path/to/script.py # any diagnostic script
 ```
+
+Exit code 3 means an isolation failure (protected state changed or a real path was used): stop and
+report it. Exit code 4 means the runner refused (no macOS sandbox): ask the user before using
+`--allow-unsandboxed`, which removes the write blocking and is not equivalent protection.
 
 Run lint when practical:
 

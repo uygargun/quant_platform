@@ -40,8 +40,13 @@ from engine.portfolio import max_sharpe_weights
 
 mu = returns.mean().values
 cov = returns.cov().values
-weights = max_sharpe_weights(mu, cov, risk_free=0.0)
+# risk_free is PER BAR here, in the units of mu (e.g. 0.05 / 252 for 5 %/yr on daily bars)
+weights = max_sharpe_weights(mu, cov, risk_free=0.05 / 252)
 ```
+
+`portfolio_weights` (below) takes the **annual** rate and converts it to per
+bar as `risk_free / periods_per_year`, the same convention as
+`engine.metrics.sharpe` (A-29).
 
 ### Mean-Variance
 
@@ -81,8 +86,11 @@ The `portfolio_weights` function routes to the appropriate method:
 ```python
 from engine.portfolio import portfolio_weights
 
-# From a returns DataFrame (columns = assets)
-weights = portfolio_weights(returns, method="max_sharpe", risk_free=0.02)
+# From a returns DataFrame (columns = assets); risk_free is annual.
+# periods_per_year=0 infers bars/year from the DatetimeIndex; any other index
+# needs it explicitly (max_sharpe raises otherwise).
+weights = portfolio_weights(returns, method="max_sharpe", risk_free=0.02,
+                            periods_per_year=0)
 
 # With lookback window for covariance estimation
 weights = portfolio_weights(returns, method="min_variance", lookback=60)
@@ -92,6 +100,15 @@ weights = portfolio_weights(returns, method="mean_variance", target_return=0.001
 ```
 
 Available methods: `equal`, `min_variance`, `max_sharpe`, `mean_variance`, `risk_parity`.
+
+The SLSQP-based methods raise `RuntimeError("... did not converge ...")`
+instead of returning a non-converged solution (for example an infeasible
+`target_return`). Variance objectives are rescaled internally, so daily-scale
+covariances (~1e-4) are solved to the true optimum, not left at the 1/N
+starting point. `engine.portfolio.annualized_stats(w, mu, cov, risk_free,
+periods_per_year)` gives (annual return, annual volatility, Sharpe) of a
+weight vector. All of these are in-sample: weights estimated and evaluated
+on the same data.
 
 ## Rebalance Schedule
 
