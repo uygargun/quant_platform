@@ -10,13 +10,17 @@ It does three things, only when QV_SANDBOX_DIR is set:
      the sandbox, via an import hook. (Catalog and lake dirs are redirected by
      QD_* env vars set in safe_pytest.py.)
   2. Records, at process exit, the effective platform paths it observed
-     (settings dirs, catalog db, RunStore paths) to <sandbox>/markers/<pid>.json.
+     (settings dirs, catalog db, RunStore paths) to <sandbox>/markers/<pid>-<ns>.json.
+     The marker is written to a .tmp file and renamed into place, so a process
+     killed mid-write (e.g. a Pool worker SIGTERM'd by Pool.terminate) leaves an
+     incomplete .tmp, never a partial .json.
   3. Nothing else: write *prevention* is done by the kernel sandbox in safe_pytest.py.
 """
 import atexit
 import json
 import os
 import sys
+import time
 
 _SANDBOX = os.environ.get("QV_SANDBOX_DIR")
 
@@ -25,6 +29,10 @@ if _SANDBOX:
 
     _OBSERVED = {"pid": os.getpid(), "argv": sys.argv[:3], "runstore_paths": [],
                  "runstore_patched": False}
+
+    def _abs(p):
+        # Resolve relative paths against this process's cwd, not the verifier's.
+        return os.path.abspath(p) if p else p
 
     def _patch_runstore(module):
         cls = getattr(module, "RunStore", None)
@@ -37,7 +45,8 @@ if _SANDBOX:
                 db_path = os.path.join(_SANDBOX, "store", "runs.db")
             orig_init(self, db_path, artifact_dir, *a, **kw)
             _OBSERVED["runstore_paths"].append(
-                [str(getattr(self, "_db_path", db_path)), str(getattr(self, "_artifact_dir", ""))])
+                [_abs(str(getattr(self, "_db_path", db_path))),
+                 _abs(str(getattr(self, "_artifact_dir", "")))])
 
         cls.__init__ = __init__
         cls._qv_patched = True
@@ -79,19 +88,22 @@ if _SANDBOX:
             mod = sys.modules.get("config.platform")
             if mod is not None and hasattr(mod, "platform_settings"):
                 s = mod.platform_settings
-                _OBSERVED["settings"] = {k: str(getattr(s, k)) for k in
+                _OBSERVED["settings"] = {k: _abs(str(getattr(s, k))) for k in
                                          ("data_dir", "raw_dir", "silver_dir", "gold_dir",
                                           "catalog_db")}
-                _OBSERVED["settings"]["dukascopy_cache_dir"] = str(s.dukascopy.cache_dir)
+                _OBSERVED["settings"]["dukascopy_cache_dir"] = _abs(str(s.dukascopy.cache_dir))
             integ = sys.modules.get("storage.integration")
             if integ is not None and getattr(integ, "_store", None) is not None:
                 st = integ._store
-                _OBSERVED["global_store"] = [str(getattr(st, "_db_path", "")),
-                                             str(getattr(st, "_artifact_dir", ""))]
+                _OBSERVED["global_store"] = [_abs(str(getattr(st, "_db_path", ""))),
+                                             _abs(str(getattr(st, "_artifact_dir", "")))]
             d = os.path.join(_SANDBOX, "markers")
             os.makedirs(d, exist_ok=True)
-            with open(os.path.join(d, f"{os.getpid()}.json"), "w") as f:
+            # Unique name (PIDs are reused across many short-lived workers); atomic rename.
+            name = os.path.join(d, f"{os.getpid()}-{time.time_ns()}")
+            with open(name + ".json.tmp", "w") as f:
                 json.dump(_OBSERVED, f)
+            os.replace(name + ".json.tmp", name + ".json")
         except Exception as exc:  # never break the host process at exit
             sys.stderr.write(f"[qv-sandbox] marker write failed: {exc}\n")
 

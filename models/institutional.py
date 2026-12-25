@@ -5,19 +5,28 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
+DATA_LAYERS = ("raw", "bronze", "silver", "gold")
+
 
 @dataclass(frozen=True)
 class DatasetRef:
     source: str
     symbol: str
     timeframe: str = "1m"
-    layer: str = "silver"
+    # Required (user decision 2026-12-21): no default and never inferred
+    # from the timeframe. `None` only keeps the positional field order (a
+    # dataclass field without a default cannot follow `timeframe`).
+    layer: str | None = None
     generation_id: str | None = None
     snapshot: str | None = None
     start: str | None = None
     end: str | None = None
 
     def __post_init__(self) -> None:
+        if self.layer not in DATA_LAYERS:
+            raise ValueError(
+                f"DatasetRef requires an explicit layer, one of {list(DATA_LAYERS)}; "
+                f"got {self.layer!r}")
         if not self.generation_id and not self.snapshot:
             raise ValueError("DatasetRef requires generation_id or snapshot")
         if self.generation_id and self.snapshot:
@@ -39,6 +48,8 @@ class DatasetBundle:
     ref: DatasetRef | None = None
     lineage_status: str = "unsafe_legacy_path"
     dataset_lineage: dict[str, Any] | None = None
+    data_quality: dict[str, Any] | None = None  # see data_service.data_quality_report
+    capabilities: Any = None  # models.data_requirements.DataCapabilities (A-new-1)
 
     @property
     def approval_eligible(self) -> bool:

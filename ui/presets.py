@@ -1,7 +1,9 @@
 """Configuration preset export/import for sidebar settings.
 
-Presets are JSON files containing all sidebar parameters so that a full
-backtest setup can be saved, shared, and restored.
+Presets are JSON files containing the sidebar parameters in ``_PRESET_KEYS``
+(not strategy params or data_path). They can be saved and exported from the
+UI; restoring them is NOT wired to the UI yet (N-09, user decision
+2026-12-21: Load is disabled until all fields can be applied).
 """
 from __future__ import annotations
 
@@ -83,7 +85,11 @@ def list_presets() -> list[str]:
 
 
 def load_preset(name: str) -> dict:
-    """Load a named preset from the presets/ directory."""
+    """Load a named preset from the presets/ directory.
+
+    Not used by the UI (N-09): returning the dict does not apply it. Wiring
+    it back requires applying every preset field to the sidebar widgets.
+    """
     clean = sanitize_name(name)
     if not _SAFE_NAME_RE.match(clean):
         raise ValueError("Invalid preset name")

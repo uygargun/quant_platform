@@ -403,7 +403,7 @@ class TestBayesianAPI:
     def test_missing_data_file_404(self, client):
         r = client.post("/optimize/bayesian", json={
             "strategy_name": "sma_cross",
-            "data_path": "/tmp/does_not_exist_12345.csv",
+            "data_path": "data/does_not_exist_12345.csv",   # A-30: inside the data root
             "param_space": {"fast": [2, 5], "slow": [6, 10]},
             "n_trials": 5,
         })
@@ -551,3 +551,104 @@ class TestBayesianVsGridBenchmark:
         # Both should pick a negative drawdown (valid metric)
         assert grid_result.best_metric <= 0
         assert bay_result.best_metric <= 0
+
+
+# ── Batch B7: A-19 / E-04 / F-05 ─────────────────────────────────────
+
+class _Boom(SMACross):
+    def generate_signals(self, df):
+        if self.params.get("fast") == 7:
+            raise ValueError("boom")
+        return super().generate_signals(df)
+
+
+class TestBayesianReliability:
+    """A-19 (a) a failing trial no longer aborts the study and is listed;
+    (b) the DSR and trial count use ALL attempted trials (failed and
+    non-finite included); (c) / F-05 only top_n Results are kept; (d) the
+    never-fed pruner is gone (pruning=True warns); (e) / E-04
+    trial_accounting.bayesian_trials = attempted trials."""
+
+    def test_failing_trial_is_recorded_not_fatal(self, sample_df):
+        r = BayesianOptimizer(_Boom, {"fast": [5, 7, 9], "slow": [30]}, sample_df).run(
+            n_trials=12, seed=0)
+        assert r.n_trials == 12
+        assert r.failures and all("boom" in f["error"] for f in r.failures)
+        assert r.trial_accounting.bayesian_trials == 12
+        assert 7 not in set(r.all_runs["fast"])
+
+    def test_dsr_counts_attempted_trials(self, sample_df, monkeypatch):
+        """With some trials failing, the DSR equals deflated_sharpe computed
+        with n_trials = attempted (12), not completed."""
+        import engine.validation as v
+        seen = []
+        real = v.deflated_sharpe
+
+        def spy(*a, **k):
+            seen.append(k["n_trials"])
+            return real(*a, **k)
+
+        monkeypatch.setattr(v, "deflated_sharpe", spy)
+        r = BayesianOptimizer(_Boom, {"fast": [5, 7, 9], "slow": [30, 40]}, sample_df).run(
+            n_trials=12, seed=1)
+        assert len(r.all_runs) < 12 and seen == [12]
+
+    def test_only_top_n_results_are_retained(self, sample_df, monkeypatch):
+        """Alive Result objects during the run stay bounded by top_n (+ the
+        one being evaluated), instead of growing with every trial."""
+        import gc
+        import weakref
+
+        import engine.bayesian_optimizer as bo
+        refs, peak = [], [0]
+        real_run = bo.Backtester.run
+
+        def spy(self, *a, **k):
+            res = real_run(self, *a, **k)
+            refs.append(weakref.ref(res))
+            gc.collect()
+            peak[0] = max(peak[0], sum(r() is not None for r in refs))
+            return res
+
+        monkeypatch.setattr(bo.Backtester, "run", spy)
+        BayesianOptimizer(SMACross, {"fast": (2, 10), "slow": (11, 30)}, sample_df, top_n=3).run(
+            n_trials=25, seed=0)
+        assert peak[0] <= 3 + 2
+
+    def test_pruning_flag_warns_and_changes_nothing(self, sample_df, caplog):
+        import logging
+        kw = dict(target="sharpe", n_trials=10, seed=42)
+        with caplog.at_level(logging.WARNING):
+            a = BayesianOptimizer(SMACross, {"fast": (2, 10), "slow": (11, 20)}, sample_df).run(
+                pruning=True, **kw)
+        b = BayesianOptimizer(SMACross, {"fast": (2, 10), "slow": (11, 20)}, sample_df).run(
+            pruning=False, **kw)
+        assert any("pruning" in rec.getMessage().lower() for rec in caplog.records)
+        pd.testing.assert_frame_equal(a.all_runs, b.all_runs)
+
+
+def test_non_finite_trial_is_listed(sample_df, monkeypatch):
+    """A trial whose target is NaN (no exception) is pruned, counted as
+    attempted, and listed in failures with its reason."""
+    import engine.bayesian_optimizer as bo
+    real = bo.Backtester.run
+
+    def nan_for_fast_5(self, df, sig, *a, **k):
+        res = real(self, df, sig, *a, **k)
+        if _nan_flag["on"]:
+            res.metrics["sharpe"] = float("nan")
+        return res
+
+    _nan_flag = {"on": False}
+
+    class Flag(SMACross):
+        def generate_signals(self, df):
+            _nan_flag["on"] = self.params.get("fast") == 5
+            return super().generate_signals(df)
+
+    monkeypatch.setattr(bo.Backtester, "run", nan_for_fast_5)
+    r = BayesianOptimizer(Flag, {"fast": [5, 6, 8], "slow": [30]}, sample_df).run(
+        n_trials=12, seed=2)
+    nf = [f for f in r.failures if f["error_type"] == "NonFiniteMetric"]
+    assert nf and all(f["params"]["fast"] == 5 for f in nf)
+    assert r.n_trials == 12 and len(r.all_runs) + len(r.failures) == 12

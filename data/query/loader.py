@@ -11,7 +11,8 @@ Usage:
     df = load_range("histdata", "EURUSD", "2020-01-01", "2023-12-31")
 """
 
-from datetime import UTC, datetime
+import re
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import polars as pl
@@ -67,6 +68,42 @@ def load_symbol(
     return scan_symbol(source, symbol, timeframe, base_dir).collect()
 
 
+_DATE_ONLY = re.compile(r"^(\d{4})-?(\d{2})-?(\d{2})$")   # YYYY-MM-DD or YYYYMMDD
+
+
+def end_filter(end, col: str = "timestamp_utc") -> pl.Expr | None:
+    """Polars filter for a range end (D-03, user decision 2026-12-21).
+
+    - A date-only end includes that whole day: ``col < next day 00:00 UTC``.
+      Date-only means an ISO date string "YYYY-MM-DD" or "YYYYMMDD"
+      (surrounding whitespace ignored) or a ``datetime.date``.
+    - An end with a time is inclusive as given: ``col <= end``. That is an
+      ISO datetime string, or a ``datetime`` / ``pd.Timestamp`` object (an
+      object always carries a time, even midnight). Naive values are UTC.
+    - None or "" means no end. Anything else raises ValueError.
+    """
+    if end is None or (isinstance(end, str) and not end.strip()):
+        return None
+    if isinstance(end, str):
+        text = end.strip()
+        if m := _DATE_ONLY.match(text):
+            d = date(int(m[1]), int(m[2]), int(m[3]))
+            return pl.col(col) < datetime(d.year, d.month, d.day, tzinfo=UTC) + timedelta(days=1)
+        try:
+            end_dt = datetime.fromisoformat(text)
+        except ValueError as exc:
+            raise ValueError(f"end {end!r} is not an ISO date or datetime") from exc
+    elif isinstance(end, datetime):        # includes pd.Timestamp
+        end_dt = end.to_pydatetime() if hasattr(end, "to_pydatetime") else end
+    elif isinstance(end, date):
+        return pl.col(col) < datetime(end.year, end.month, end.day, tzinfo=UTC) + timedelta(days=1)
+    else:
+        raise ValueError(f"end must be an ISO string, date or datetime, got {type(end).__name__}")
+    if end_dt.tzinfo is None:
+        end_dt = end_dt.replace(tzinfo=UTC)
+    return pl.col(col) <= end_dt
+
+
 def load_range(
     source: str,
     symbol: str,
@@ -78,36 +115,19 @@ def load_range(
     """Load data for a symbol within a date range.
 
     start/end can be ISO strings ("2020-01-01") or datetime objects.
-    Date-only strings are inclusive: "2023-12-31" means through end-of-day.
+    A date-only end includes that whole day (``end_filter``); an end with a
+    time is inclusive as given.
     """
     if isinstance(start, str):
         start = datetime.fromisoformat(start)
-    if isinstance(end, str):
-        end_dt = datetime.fromisoformat(end)
-        # Date-only strings (no time component) should include the full day.
-        # "2023-12-31" means up to 2023-12-31T23:59:59.999999, not midnight.
-        is_midnight = (
-            end_dt.hour == 0 and end_dt.minute == 0
-            and end_dt.second == 0 and end_dt.microsecond == 0
-        )
-        if is_midnight:
-            end_dt = end_dt.replace(hour=23, minute=59, second=59, microsecond=999999)
-        end = end_dt
-
-    # Ensure tz-aware for comparison with UTC timestamps
     if start.tzinfo is None:
         start = start.replace(tzinfo=UTC)
-    if end.tzinfo is None:
-        end = end.replace(tzinfo=UTC)
 
-    lf = scan_symbol(source, symbol, timeframe, base_dir)
-    return (
-        lf.filter(
-            (pl.col("timestamp_utc") >= start)
-            & (pl.col("timestamp_utc") <= end)
-        )
-        .collect()
-    )
+    lf = scan_symbol(source, symbol, timeframe, base_dir).filter(
+        pl.col("timestamp_utc") >= start)
+    if (expr := end_filter(end)) is not None:
+        lf = lf.filter(expr)
+    return lf.collect()
 
 
 def load_multiple_symbols(

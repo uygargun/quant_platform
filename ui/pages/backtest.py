@@ -5,8 +5,9 @@ import os
 
 import streamlit as st
 
+from engine.notices import BACKTEST_NOTICE_IDS
 from ui import charts, components
-from ui.state import add_history, format_params_short, get_state
+from ui.state import add_history, format_params_short, get_state, slim_output
 
 
 def render_bt_results(out: dict, key_prefix: str = "bt") -> None:
@@ -14,6 +15,8 @@ def render_bt_results(out: dict, key_prefix: str = "bt") -> None:
     result = out["_internals"]["result"]
 
     components.render_summary_cards(out["metrics"], out.get("validation"))
+    if out.get("validation"):
+        components.show_notices(*BACKTEST_NOTICE_IDS)
     st.markdown("")
 
     if out.get("validation"):
@@ -57,21 +60,20 @@ def render_bt_results(out: dict, key_prefix: str = "bt") -> None:
                 trade_df["shares"] = trade_df["shares"].round(4)
             st.dataframe(trade_df, use_container_width=True, hide_index=True)
 
-    # Download report
-    from services.report_export import ReportExporter
-    html = ReportExporter().generate_html(
-        title=f"Backtest Report — {out['strategy']}",
-        equity_curve=result.equity_curve,
-        metrics=out["metrics"],
-        trades=result.trades if len(result.trades) > 0 else None,
-        regimes=result.regimes,
-        benchmark=result.benchmark_equity,
-    )
-    st.download_button(
-        "Download Report", html,
-        "backtest_report.html", "text/html",
-        key=f"{key_prefix}_download",
-    )
+    # Download report (generated on demand, not per rerun)
+    def _report() -> str:
+        from services.report_export import ReportExporter
+        return ReportExporter().generate_html(
+            title=f"Backtest Report — {out['strategy']}",
+            equity_curve=result.equity_curve,
+            metrics=out["metrics"],
+            trades=result.trades if len(result.trades) > 0 else None,
+            regimes=result.regimes,
+            benchmark=result.benchmark_equity,
+        )
+
+    components.report_download(_report, "backtest_report.html",
+                               key=f"{key_prefix}_report")
 
 
 def render(tab, ctx: dict) -> None:
@@ -80,7 +82,7 @@ def render(tab, ctx: dict) -> None:
 
     with tab:
         with st.container():
-            col_val, col_spacer, col_run = st.columns([1, 2, 1])
+            col_val, _, col_run = st.columns([1, 2, 1])
             with col_val:
                 run_validate = st.checkbox("Run Approval Validation", value=True)
             with col_run:
@@ -125,7 +127,9 @@ def render(tab, ctx: dict) -> None:
                       f"· {os.path.basename(ctx['data_path'])}",
                 metrics=out["metrics"],
                 equity_curve=result_obj.equity_curve,
-                full_output=out,
+                # Keep only the Result the detail view renders — not the
+                # full price/signal DataFrames.
+                full_output=slim_output(out, {"result": result_obj}),
             )
 
         if get_state("bt_result") is not None:

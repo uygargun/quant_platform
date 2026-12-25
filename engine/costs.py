@@ -15,12 +15,25 @@ Usage:
 from __future__ import annotations
 
 import math
+from numbers import Real
 
 import numpy as np
 
+from models.data_requirements import DataField
+
 
 class CostModel:
-    """Base interface for transaction cost models."""
+    """Base interface for transaction cost models.
+
+    The backtester calls ``prepare()`` and ``compute()`` on a per-run deep
+    copy (F-01), never on the instance held by ``BacktestConfig``: models
+    must be deep-copyable, and state recorded during a run stays on the copy.
+    """
+
+    @property
+    def data_requirements(self) -> frozenset[DataField]:
+        """Data the model needs beyond OHLC (A-new-1)."""
+        return frozenset()
 
     def prepare(self, closes: np.ndarray, index) -> None:
         """Pre-compute any bar-level state before the backtest loop.
@@ -87,24 +100,40 @@ class PercentageCost(CostModel):
         return notional * self.rate
 
 
-class SpreadCost(CostModel):
-    """Half-spread cost — models crossing the bid-ask spread.
+def _check_rate(name: str, value, *, positive: bool = False, allow_none: bool = False) -> None:
+    """Cost parameters must be finite real numbers >= 0 (> 0 if positive)."""
+    if value is None and allow_none:
+        return
+    ok = (isinstance(value, Real) and not isinstance(value, bool) and math.isfinite(value)
+          and (value > 0 if positive else value >= 0))
+    if not ok:
+        bound = "> 0" if positive else ">= 0"
+        raise ValueError(f"{name} must be a finite number {bound}, got {value!r}")
 
-    cost = notional * spread_bps / 10_000 / 2
+
+class SpreadCost(CostModel):
+    """Half-spread cost plus commission — crossing the bid-ask spread.
+
+    cost = notional * (spread_bps / 2 + commission_bps) / 10_000
+
+    The half-spread is the execution cost (no separate slippage, A-24).
     """
 
-    def __init__(self, spread_bps: float = 0.0):
+    def __init__(self, spread_bps: float = 0.0, commission_bps: float = 0.0):
+        _check_rate("spread_bps", spread_bps)
+        _check_rate("commission_bps", commission_bps)
         self.spread_bps = spread_bps
+        self.commission_bps = commission_bps
 
     def compute(self, notional: float, price: float, volume: float,
                 bar_idx: int | None = None) -> float:
-        return notional * self.spread_bps / 10_000 / 2
+        return notional * (self.spread_bps / 2 + self.commission_bps) / 10_000
 
 
 class SqrtImpactCost(CostModel):
     """Square-root market impact model.
 
-    cost = sigma * sqrt(notional / adv) * notional
+    cost = sigma * sqrt(notional / adv) * notional + notional * commission_bps / 10_000
 
     where adv = price * volume (average daily dollar volume).
 
@@ -117,16 +146,29 @@ class SqrtImpactCost(CostModel):
                price * volume per bar.
     """
 
-    def __init__(self, sigma: float = 0.05, adv: float | None = None):
+    def __init__(self, sigma: float = 0.05, adv: float | None = None,
+                 commission_bps: float = 0.0):
+        # adv <= 0 would mean "per-bar ADV" to the Numba kernel but
+        # "commission only" to compute(): reject it (A-24 review).
+        _check_rate("sigma", sigma)
+        _check_rate("adv", adv, positive=True, allow_none=True)
+        _check_rate("commission_bps", commission_bps)
         self.sigma = sigma
         self.adv = adv
+        self.commission_bps = commission_bps  # A-24: impact replaces slippage
+
+    @property
+    def data_requirements(self) -> frozenset[DataField]:
+        # Per-bar ADV = price * volume needs traded volume; a fixed ADV does not.
+        return frozenset({DataField.TRADED_VOLUME}) if self.adv is None else frozenset()
 
     def compute(self, notional: float, price: float, volume: float,
                 bar_idx: int | None = None) -> float:
         adv = self.adv if self.adv is not None else price * volume
+        commission = notional * self.commission_bps / 10_000
         if adv <= 0:
-            return 0.0
-        return self.sigma * math.sqrt(notional / adv) * notional
+            return commission
+        return self.sigma * math.sqrt(notional / adv) * notional + commission
 
 
 class VolSlippageCost(CostModel):
@@ -146,8 +188,11 @@ class VolSlippageCost(CostModel):
         base_slippage_bps: Slippage in bps at reference volatility.
         commission_bps:    Flat commission in bps (vol-independent).
         lookback:          Rolling window for realized vol (bars).
-        ref_vol:           Reference per-bar std dev. If None, the median
-                           of the rolling vol series is used.
+        ref_vol:           Reference per-bar std dev. If None, the expanding
+                           median of the rolling vol up to each bar is used
+                           (causal, R-1); the scalar is 1.0 until the window
+                           is full (bar < lookback) and wherever that median
+                           is 0.
     """
 
     def __init__(
@@ -157,6 +202,11 @@ class VolSlippageCost(CostModel):
         lookback: int = 20,
         ref_vol: float | None = None,
     ):
+        _check_rate("base_slippage_bps", base_slippage_bps)
+        _check_rate("commission_bps", commission_bps)
+        if not (isinstance(lookback, int) and lookback >= 1):
+            raise ValueError(f"lookback must be an int >= 1, got {lookback!r}")
+        _check_rate("ref_vol", ref_vol, allow_none=True)
         self.base_slippage_bps = base_slippage_bps
         self.commission_bps = commission_bps
         self.lookback = lookback
@@ -181,11 +231,16 @@ class VolSlippageCost(CostModel):
             .values
         )
 
-        ref = self.ref_vol if self.ref_vol is not None else np.median(vol_arr)
-        if ref <= 0:
-            self._vol_scalar = np.ones(n)
-        else:
-            self._vol_scalar = vol_arr / ref
+        if self.ref_vol is not None:
+            ref = self.ref_vol
+            self._vol_scalar = np.ones(n) if ref <= 0 else vol_arr / ref
+            return
+        # R-1: expanding median over full-window bars only, never the whole
+        # sample (which let future volatility rescale past slippage).
+        full = pd.Series(np.where(np.arange(n) >= lb, vol_arr, np.nan))
+        ref = full.expanding().median().to_numpy()
+        ok = np.isfinite(ref) & (ref > 0)
+        self._vol_scalar = np.where(ok, vol_arr / np.where(ok, ref, 1.0), 1.0)
 
     def compute(self, notional: float, price: float, volume: float,
                 bar_idx: int | None = None) -> float:

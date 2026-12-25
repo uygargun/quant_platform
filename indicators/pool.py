@@ -9,8 +9,10 @@ from collections import defaultdict
 from indicators.base import Indicator
 from indicators.mean_reversion import RSI, BollingerBands
 from indicators.momentum import RateOfChange
+from indicators.ott_family import ROTT, AlphaTrend, Firsatci, Risotto
 from indicators.trend import MACD, EMACrossover, SMACrossover
 from indicators.volatility import ATR, RollingStd
+from models.data_requirements import DataCapabilities
 
 
 def build_pool() -> list[Indicator]:
@@ -24,7 +26,26 @@ def build_pool() -> list[Indicator]:
         RateOfChange(),
         ATR(),
         RollingStd(),
+        AlphaTrend(),
+        Firsatci(),
+        ROTT(),
+        Risotto(),
     ]
+
+
+def eligible_pool(
+    capabilities: DataCapabilities | None,
+    pool: list[Indicator] | tuple[Indicator, ...] | None = None,
+) -> list[Indicator]:
+    """Indicators whose data_requirements the dataset meets (A-new-1).
+
+    ``capabilities`` None (unknown) returns the pool unfiltered. Excluded
+    indicators are not replaced by anything.
+    """
+    pool = list(build_pool() if pool is None else pool)
+    if capabilities is None:
+        return pool
+    return [ind for ind in pool if all(capabilities.has(f) for f in ind.data_requirements)]
 
 
 # Module-level convenience — importable as `from indicators.pool import indicator_pool`

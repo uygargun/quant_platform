@@ -2,6 +2,10 @@
 
 These are the contracts between CLI (or any caller) and the services.
 All fields have sensible defaults matching the engine's own defaults.
+
+Unit convention: ``commission`` and ``slippage`` are **percent of notional**
+(0.05 = 0.05% = 5 bps). ``services.config_builder.build_config`` converts
+percent to bps for the engine's cost models.
 """
 from __future__ import annotations
 
@@ -25,7 +29,6 @@ class BacktestRequest:
     take_profit_pct: float | None = None
     validate: bool = False
     dataset_ref: DatasetRef | dict | None = None
-    validation_config: ValidationConfig | dict | None = None
     execution_model: ExecutionModel | dict | None = None
     research_mode: bool = False
     cost_model_type: str = "flat"
@@ -85,7 +88,6 @@ class OptimizationRequest:
     n_jobs: int = 1
     top: int = 5
     dataset_ref: DatasetRef | dict | None = None
-    validation_config: ValidationConfig | dict | None = None
     execution_model: ExecutionModel | dict | None = None
     research_mode: bool = False
     manual_reruns: int = 0
@@ -121,7 +123,6 @@ class BayesianOptimizationRequest:
     top: int = 5
     seed: int | None = None
     dataset_ref: DatasetRef | dict | None = None
-    validation_config: ValidationConfig | dict | None = None
     execution_model: ExecutionModel | dict | None = None
     research_mode: bool = False
     manual_reruns: int = 0
@@ -179,7 +180,7 @@ class ResearchConfig:
     trials: int = 100
     top_k: int = 5
     holdout: float = 30.0
-    min_indicators: int = 2
+    min_indicators: int = 1
     max_indicators: int = 5
     indicator_corr: float = 0.9
     strategy_corr: float = 0.8

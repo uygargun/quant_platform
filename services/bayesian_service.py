@@ -5,23 +5,20 @@ import math
 
 from engine import BayesianOptimizer
 from models.institutional import TrialAccounting
-from services.config_builder import build_config
-from services.data_service import load_bundle
+from services._base import EngineService
 from storage.integration import auto_persist
+from storage.manifest import capture_data_identity
 from strategy import BaseStrategy
 
 from .requests import BayesianOptimizationRequest
 from .responses import BayesianOptimizationResponse, OptimizationInternals
 
 
-class BayesianOptimizationService:
+class BayesianOptimizationService(EngineService):
     """Runs Bayesian optimization over strategy parameters.
 
     CLI -> BayesianOptimizationService -> BayesianOptimizer -> Engine.
     """
-
-    def __init__(self, registry) -> None:
-        self._registry = registry
 
     def run(
         self,
@@ -30,28 +27,9 @@ class BayesianOptimizationService:
         overrides: dict[str, type[BaseStrategy]] | None = None,
     ) -> BayesianOptimizationResponse:
         """Execute Bayesian optimization and return a typed response."""
-        strategy_cls = self._registry.resolve(
-            req.strategy_name, overrides=overrides,
-        )
-        cfg = build_config(
-            req.capital, req.commission, req.slippage,
-            position_mode=req.position_mode,
-            stop_loss_pct=req.stop_loss_pct,
-            take_profit_pct=req.take_profit_pct,
-            cost_model_type=req.cost_model_type,
-            cost_model_params=req.cost_model_params,
-            risk_manager_params=req.risk_manager_params,
-            risk_free_rate=req.risk_free_rate,
-            close_on_end=req.close_on_end,
-            compute_regimes=req.compute_regimes,
-            volume_limit=req.volume_limit,
-            periods_per_year=req.periods_per_year,
-        )
-        bundle = load_bundle(
-            req.data_path,
-            dataset_ref=req.dataset_ref,
-            research_mode=req.research_mode,
-        )
+        # Hash a plain-file source before it is loaded (N2).
+        data_identity_pre = capture_data_identity(req)
+        strategy_cls, cfg, bundle = self._prepare(req, overrides)
         df = bundle.data
 
         opt = BayesianOptimizer(
@@ -66,6 +44,7 @@ class BayesianOptimizationService:
             pruning=req.pruning,
             early_stopping_rounds=req.early_stopping_rounds,
             seed=req.seed,
+            manual_reruns=req.manual_reruns,
         )
 
         deflated_sharpe = None
@@ -101,5 +80,8 @@ class BayesianOptimizationService:
             approval_eligible=bundle.approval_eligible,
             internals=OptimizationInternals(opt_result=result),
         )
-        response.experiment_id = auto_persist(response)
+        response.experiment_id = auto_persist(
+            response, request=req, config=cfg, overrides_used=bool(overrides),
+            data_identity_pre=data_identity_pre,
+        )
         return response

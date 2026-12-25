@@ -44,7 +44,9 @@ class ValidationEvidence:
 
     # Cost sensitivity
     breakeven_bps: float | None = None   # None=not tested, inf=never crosses
-    commission_bps: float = 7.0
+    # Effective cost actually paid, bps of traded notional (C-07); from_result
+    # fills it from Result.effective_cost_bps. None = unknown.
+    commission_bps: float | None = None
 
     # Regime analysis
     regime_sharpe_cv: float | None = None
@@ -264,16 +266,20 @@ class StrategyValidator:
                 )
                 scores.append(1.0)
 
-        # ---- 5. Cost sensitivity ----
+        # ---- 5. Cost sensitivity (margin vs the effective cost, C-07) ----
         n_possible += 1
-        if e.breakeven_bps is not None:
+        cost_known = (e.commission_bps is not None and np.isfinite(e.commission_bps)
+                      and e.commission_bps > 0)
+        be_tested = e.breakeven_bps is not None and (
+            e.breakeven_bps == float("inf") or np.isfinite(e.breakeven_bps))
+        if be_tested and (e.breakeven_bps == float("inf") or cost_known):
             n_run += 1
             if e.breakeven_bps == float("inf"):
                 positives.append(
                     "+ Cost-immune (metric never crosses zero)"
                 )
                 scores.append(1.0)
-            elif e.commission_bps > 0:
+            else:
                 margin = e.breakeven_bps / e.commission_bps
                 if margin < t.cost_margin_reject:
                     rejects.append(
@@ -515,26 +521,19 @@ class StrategyValidator:
         """
         from engine.regime import per_regime_metrics, robustness_score
 
+        eff = getattr(result, "effective_cost_bps", float("nan"))
         ev = ValidationEvidence(
             sharpe=result.metrics.get("sharpe"),
             max_drawdown=result.metrics.get("max_drawdown"),
             n_bars=len(result.equity_curve),
+            commission_bps=float(eff) if np.isfinite(eff) else None,
         )
 
         # Regime analysis
         if result.regimes is not None:
-            rm = per_regime_metrics(result.equity_curve, result.regimes)
-            if len(rm) >= 2:
-                sharpes = [m.sharpe for m in rm.values()]
-                mu = np.mean(sharpes)
-                sigma = np.std(sharpes)
-                ev.regime_sharpe_cv = (
-                    abs(sigma / mu) if abs(mu) > 1e-10 else float("inf")
-                )
-            ev.n_regimes_total = len(rm)
-            ev.n_regimes_profitable = sum(
-                1 for m in rm.values() if m.sharpe > 0
-            )
+            rm = per_regime_metrics(result.equity_curve, result.regimes,
+                                    periods=result.periods_per_year)
+            _regime_evidence(ev, rm)
 
             # Auto-compute robustness score if not overridden
             if "robustness_total" not in overrides:
@@ -545,6 +544,7 @@ class StrategyValidator:
                         "oos_ratio", "breakeven_bps", "commission_bps",
                     )
                 }
+                rob_kwargs.setdefault("commission_bps", ev.commission_bps)
                 rob_kwargs["regime_metrics"] = rm
                 rob = robustness_score(**rob_kwargs)
                 ev.robustness_total = rob.total_score
@@ -559,8 +559,6 @@ class StrategyValidator:
     @staticmethod
     def from_walkforward(wf_result, **overrides) -> ValidationEvidence:
         """Extract ValidationEvidence from a WalkForwardResult."""
-        from engine.regime import per_regime_metrics
-
         ev = ValidationEvidence(
             sharpe=wf_result.metrics.get("sharpe"),
             max_drawdown=wf_result.metrics.get("max_drawdown"),
@@ -569,24 +567,15 @@ class StrategyValidator:
 
         # IS/OOS degradation
         with suppress(AttributeError):
-            ev.oos_ratio = wf_result.is_oos_ratio
+            r = wf_result.is_oos_ratio
+            # NaN = not applicable (C-04): no evidence, never a pass.
+            ev.oos_ratio = None if r is None or not np.isfinite(r) else r
 
-        # Regime analysis on OOS equity
-        if hasattr(wf_result, "_regimes") and wf_result._regimes is not None:
-            rm = per_regime_metrics(
-                wf_result.equity_curve, wf_result._regimes,
-            )
-            if len(rm) >= 2:
-                sharpes = [m.sharpe for m in rm.values()]
-                mu = np.mean(sharpes)
-                sigma = np.std(sharpes)
-                ev.regime_sharpe_cv = (
-                    abs(sigma / mu) if abs(mu) > 1e-10 else float("inf")
-                )
-            ev.n_regimes_total = len(rm)
-            ev.n_regimes_profitable = sum(
-                1 for m in rm.values() if m.sharpe > 0
-            )
+        # Regime analysis on OOS equity. A-28: regime_breakdown classifies the
+        # regimes on first access (_regimes alone is None until then).
+        rm = getattr(wf_result, "regime_breakdown", None)
+        if rm:
+            _regime_evidence(ev, rm)
 
         for key, val in overrides.items():
             if hasattr(ev, key):
@@ -611,3 +600,12 @@ class StrategyValidator:
                 setattr(ev, key, val)
 
         return ev
+
+
+def _regime_evidence(ev: ValidationEvidence, rm: dict) -> None:
+    """Fill the regime fields of ``ev`` from per-regime metrics."""
+    from engine.regime import regime_sharpe_cv
+
+    ev.regime_sharpe_cv = regime_sharpe_cv(rm)   # None near a zero mean (C-07)
+    ev.n_regimes_total = len(rm)
+    ev.n_regimes_profitable = sum(1 for m in rm.values() if m.sharpe > 0)

@@ -1,8 +1,9 @@
 """Persistent user preferences for the dashboard.
 
-Saves last-used sidebar settings to a JSON file so they survive
-across sessions.  Loaded on startup and applied to session_state
-before the sidebar renders.
+Saves last-used sidebar settings to a JSON file so they survive across
+sessions. ``load_preferences()`` is read once per session by the sidebar
+and applied as widget defaults; ``save_preferences()`` writes only when
+the values actually changed (not on every rerun).
 """
 from __future__ import annotations
 
@@ -14,16 +15,12 @@ log = logging.getLogger(__name__)
 
 _PREFS_PATH = Path(".streamlit_prefs.json")
 
-_PREF_KEYS = [
-    "signal_mode", "param_fast", "param_slow", "param_period",
-    "param_oversold", "param_overbought", "param_lookback",
-    "param_entry_z", "param_exit_z",
-]
+# Last-written prefs (process-wide) — skip disk writes when unchanged.
+_last_saved: dict | None = None
 
 
-def save_preferences(ctx: dict) -> None:
-    """Persist current sidebar context to disk."""
-    prefs = {
+def _prefs_from_ctx(ctx: dict) -> dict:
+    return {
         "strategy_name": ctx.get("strategy_name"),
         "capital": ctx.get("capital"),
         "commission": ctx.get("commission"),
@@ -35,8 +32,17 @@ def save_preferences(ctx: dict) -> None:
         "compute_regimes": ctx.get("compute_regimes"),
         "periods_per_year": ctx.get("periods_per_year"),
     }
+
+
+def save_preferences(ctx: dict) -> None:
+    """Persist current sidebar context to disk if it changed."""
+    global _last_saved
+    prefs = _prefs_from_ctx(ctx)
+    if prefs == _last_saved:
+        return
     try:
         _PREFS_PATH.write_text(json.dumps(prefs, indent=2, default=str))
+        _last_saved = prefs
     except Exception:
         log.debug("Failed to save preferences", exc_info=True)
 
@@ -46,7 +52,8 @@ def load_preferences() -> dict:
     if not _PREFS_PATH.exists():
         return {}
     try:
-        return json.loads(_PREFS_PATH.read_text())
+        prefs = json.loads(_PREFS_PATH.read_text())
+        return prefs if isinstance(prefs, dict) else {}
     except Exception:
         log.debug("Failed to load preferences", exc_info=True)
         return {}

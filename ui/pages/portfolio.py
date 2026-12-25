@@ -112,10 +112,26 @@ def render(tab, ctx: dict) -> None:
                 max_value=20.0, step=0.5, key="port_rfr",
             ) / 100.0
 
+        from engine.metrics import effective_periods
+        if isinstance(returns_df.index, pd.DatetimeIndex):
+            try:   # A-29: the data's own bars per year, not a hard-coded 252
+                periods = effective_periods(0, returns_df.index)
+            except ValueError as e:
+                st.error(f"Cannot infer bars per year from the data index: {e}")
+                st.stop()
+            p_note = f"{periods} bars/year (from the data)"
+        else:      # no dates (e.g. they did not parse): ask, never assume 252
+            st.warning("The data has no date index, so bars per year cannot be inferred.")
+            periods = int(st.number_input("Bars per Year", value=252, min_value=1,
+                                          max_value=525_600, step=1, key="port_ppy"))
+            p_note = f"{periods} bars/year (entered)"
+        st.caption(f"Annualization: {p_note}. Weights and statistics below are "
+                   "in-sample: estimated and evaluated on the same data window.")
+
         target_return = None
         if method == "mean_variance":
             target_return = st.number_input(
-                "Target Daily Return",
+                "Target Return per Bar",
                 value=float(returns_df.mean().mean()),
                 format="%.6f", key="port_target_ret",
             )
@@ -133,17 +149,21 @@ def render(tab, ctx: dict) -> None:
                     risk_free=risk_free,
                     target_return=target_return,
                     lookback=lb,
+                    periods_per_year=periods,
                 )
             except Exception as e:
                 st.error(str(e))
                 st.stop()
 
             weight_dict = dict(zip(returns_df.columns, weights))
+            # Stats and the frontier use the same window as the weights.
+            window = (returns_df.iloc[-lb:] if lb and lb < len(returns_df) else returns_df)
             st.session_state["port_result"] = {
                 "weights": weight_dict,
                 "method": method,
-                "returns_df": returns_df,
+                "returns_df": window,
                 "risk_free": risk_free,
+                "periods": periods,
             }
 
         if st.session_state.get("port_result") is not None:
@@ -166,13 +186,12 @@ def render(tab, ctx: dict) -> None:
                 st.dataframe(pd.DataFrame(w_rows),
                              use_container_width=True, hide_index=True)
 
-                # Portfolio stats
+                # Portfolio stats (in-sample; the data's bars per year, A-29)
+                from engine.portfolio import annualized_stats
                 w = np.array(list(weight_dict.values()))
-                mu = ret_df.mean().values
-                cov = ret_df.cov().values
-                port_ret = float(w @ mu) * 252
-                port_vol = float(np.sqrt(w @ cov @ w)) * np.sqrt(252)
-                port_sharpe = (port_ret - result["risk_free"]) / port_vol if port_vol > 0 else 0
+                port_ret, port_vol, port_sharpe = annualized_stats(
+                    w, ret_df.mean().values, ret_df.cov().values,
+                    result["risk_free"], result["periods"])
 
                 mc1, mc2, mc3 = st.columns(3)
                 with mc1:
@@ -196,15 +215,17 @@ def render(tab, ctx: dict) -> None:
 
             # ── Efficient frontier ───────────────────────────────────
             with st.expander("Efficient Frontier", expanded=True):
-                _render_frontier(ret_df, result["risk_free"])
+                _render_frontier(ret_df, result["risk_free"], result["periods"])
 
         elif not run_port:
             pass  # empty state already shown above
 
 
-def _render_frontier(returns_df: pd.DataFrame, risk_free: float) -> None:
-    """Generate and display the efficient frontier scatter plot."""
+def _render_frontier(returns_df: pd.DataFrame, risk_free: float, periods: int) -> None:
+    """Generate and display the efficient frontier scatter plot (in-sample;
+    ``risk_free`` annual, ``periods`` bars per year)."""
     from engine.portfolio import (
+        annualized_stats,
         equal_weight,
         max_sharpe_weights,
         min_variance_weights,
@@ -214,7 +235,6 @@ def _render_frontier(returns_df: pd.DataFrame, risk_free: float) -> None:
     n_assets = returns_df.shape[1]
     mu = returns_df.mean().values
     cov = returns_df.cov().values
-    sqrt_252 = np.sqrt(252)
 
     # Random portfolios
     rng = np.random.RandomState(42)
@@ -224,27 +244,23 @@ def _render_frontier(returns_df: pd.DataFrame, risk_free: float) -> None:
     rand_sharpes = np.empty(n_random)
     for i in range(n_random):
         w = rng.dirichlet(np.ones(n_assets))
-        r = float(w @ mu) * 252
-        v = float(np.sqrt(w @ cov @ w)) * sqrt_252
-        rand_rets[i] = r
-        rand_vols[i] = v
-        rand_sharpes[i] = (r - risk_free) / v if v > 1e-10 else 0
+        rand_rets[i], rand_vols[i], rand_sharpes[i] = annualized_stats(
+            w, mu, cov, risk_free, periods)
 
     # Optimal points
     optimal = {}
     for method_name, func in [
         ("equal", lambda: equal_weight(n_assets)),
         ("min_variance", lambda: min_variance_weights(cov)),
-        ("max_sharpe", lambda: max_sharpe_weights(mu, cov, risk_free)),
+        ("max_sharpe", lambda: max_sharpe_weights(mu, cov, risk_free / periods)),
         ("risk_parity", lambda: risk_parity_weights(cov)),
     ]:
         try:
             w = func()
-            r = float(w @ mu) * 252
-            v = float(np.sqrt(w @ cov @ w)) * sqrt_252
+            r, v, _ = annualized_stats(w, mu, cov, risk_free, periods)
             optimal[method_name] = (v, r)
-        except Exception:
-            pass
+        except Exception as e:   # e.g. non-converged optimiser: say so, no silent gap
+            st.warning(f"{method_name}: {e}")
 
     st.plotly_chart(
         charts.efficient_frontier_chart(

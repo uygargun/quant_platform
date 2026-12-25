@@ -412,6 +412,12 @@ class Catalog:
 # ---------------------------------------------------------------------------
 
 
+def compute_bytes_hash(data: bytes) -> str:
+    """Hash of in-memory file contents, identical to ``compute_file_hash``
+    of a file holding ``data`` (D-03: verify the bytes that are parsed)."""
+    return hashlib.sha256(data).hexdigest()[:32]
+
+
 def compute_file_hash(path: Path) -> str:
     """Compute SHA-256 hash of a file. Uses streaming for large files."""
     h = hashlib.sha256()

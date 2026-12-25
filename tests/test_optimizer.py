@@ -363,3 +363,164 @@ class TestGridOptimizerMemorySafe:
         assert serial.best_params == parallel.best_params
         assert serial.best_metric == pytest.approx(parallel.best_metric, rel=1e-6)
         pd.testing.assert_frame_equal(serial.all_runs, parallel.all_runs)
+
+
+# ── Batch B7: A-06 grid validation, A-18 / F-04 parallel combos ──────
+
+def test_grid_rejects_bayesian_range_tuples():
+    """A-06: (lo, hi) / (lo, hi, "float") are Bayesian ranges; a grid of
+    them tested only the endpoints or the literal string "float"."""
+    df = _make_trending()
+    for bad in ({"fast": (5, 20), "slow": [30]}, {"fast": [5], "slow": (30.0, 60.0, "float")}):
+        with pytest.raises(ValueError, match="grid"):
+            GridOptimizer(SMACross, bad, df)
+
+
+def test_explicit_combination_list():
+    """A list of parameter dicts is an explicit grid (E-05 subsampling)."""
+    df = _make_trending()
+    combos = [{"fast": 5, "slow": 30}, {"fast": 10, "slow": 40}]
+    r = GridOptimizer(SMACross, combos, df).run()
+    assert len(r.all_runs) == 2 and r.trial_accounting.parameter_combinations_tested == 2
+    assert set(r.best_params) == {"fast", "slow"}
+
+
+def test_bound_combo_parallel_equals_serial():
+    """A-18: a bound IndicatorComboStrategy class was not picklable, so
+    n_jobs > 1 raised PicklingError. It must run and equal n_jobs = 1."""
+    from indicators import RSI as RSIInd
+    from indicators import SMACrossover
+    from strategy.indicator_combo import IndicatorComboStrategy
+    df = _make_trending()
+    combo = IndicatorComboStrategy.bind([SMACrossover(), RSIInd()])
+    grid = {"sma_crossover__fast": [10, 20], "sma_crossover__slow": [50], "rsi__period": [7, 14]}
+    serial = GridOptimizer(combo, grid, df, n_jobs=1).run()
+    parallel = GridOptimizer(combo, grid, df, n_jobs=2).run()
+    cols = list(grid) + ["sharpe", "total_return"]
+    pd.testing.assert_frame_equal(
+        serial.all_runs[cols].sort_values(list(grid)).reset_index(drop=True),
+        parallel.all_runs[cols].sort_values(list(grid)).reset_index(drop=True))
+
+
+def test_bound_combo_class_pickles_round_trip():
+    import pickle
+
+    from indicators import SMACrossover
+    from strategy.indicator_combo import IndicatorComboStrategy
+    df = _make_trending()
+    combo = IndicatorComboStrategy.bind([SMACrossover()])
+    clone = pickle.loads(pickle.dumps(combo))
+    p = {"sma_crossover__fast": 10, "sma_crossover__slow": 50}
+    pd.testing.assert_frame_equal(clone(p)(df), combo(p)(df))
+    assert clone.data_requirements == combo.data_requirements
+
+
+def test_parallel_workers_get_the_frame_once(monkeypatch):
+    """F-04: the pool is built with an initializer that receives the
+    DataFrame, and tasks carry only parameter dicts (old: the whole
+    optimizer, DataFrame included, was pickled per task)."""
+    import multiprocessing as mp
+
+    import engine.optimizer as opt_mod
+    seen = {}
+    real_pool = mp.Pool
+
+    def spy_pool(*a, **k):
+        seen.update(k)
+        return real_pool(*a, **k)
+
+    monkeypatch.setattr(opt_mod.mp, "Pool", spy_pool)
+    df = _make_trending()
+    GridOptimizer(SMACross, {"fast": [5, 10], "slow": [30, 40]}, df, n_jobs=2).run()
+    assert seen.get("initializer") is opt_mod._init_worker
+    assert any(isinstance(x, pd.DataFrame) for x in seen.get("initargs", ()))
+
+
+def test_range_and_array_grids_are_accepted():
+    import numpy as np
+    df = _make_trending()
+    r = GridOptimizer(SMACross, {"fast": range(5, 15, 5), "slow": np.array([30, 40])}, df).run()
+    assert len(r.all_runs) == 4
+
+
+# ── B7 review conditions ─────────────────────────────────────────────
+
+from indicators import RSI as _RSIInd  # noqa: E402
+from indicators import SMACrossover as _SMAInd  # noqa: E402
+from indicators.base import Category as _Cat  # noqa: E402
+from indicators.base import Indicator as _Ind  # noqa: E402
+from strategy.indicator_combo import IndicatorComboStrategy as _Combo  # noqa: E402
+
+
+class _ScaledMomentum(_Ind):
+    """Instance-parameterised custom indicator (state set in __init__)."""
+    name = "scaled_mom"
+    category = _Cat.MOMENTUM
+    param_space = {"lb": [5, 10]}
+
+    def __init__(self, scale):
+        self.scale = scale
+
+    def generate(self, df, **params):
+        lb = int(params.get("lb", 5))
+        return (df["close"].pct_change(lb) * self.scale).clip(-1, 1).fillna(0.0)
+
+
+_BOUND_A = _Combo.bind([_SMAInd(), _ScaledMomentum(scale=50)])
+
+
+class _NegOfBound(_BOUND_A):
+    """Subclass of a bound class with its own override: must pickle by
+    reference, not be rebuilt as the plain bound class."""
+
+    def generate_signals(self, df):
+        out = super().generate_signals(df)
+        out["signal"] = -out["signal"]
+        return out
+
+
+class _AddsRSI(_Combo):
+    @classmethod
+    def bind(cls, indicators):
+        return super().bind(list(indicators) + [_RSIInd()])
+
+
+@pytest.mark.parametrize("cls", [_BOUND_A, _NegOfBound], ids=["bound", "subclass_of_bound"])
+def test_parallel_equals_serial_for_custom_and_subclassed_combos(cls):
+    df = _make_trending()
+    grid = {"sma_crossover__fast": [10, 20], "sma_crossover__slow": [50],
+            "scaled_mom__lb": [5, 10]}
+    s = GridOptimizer(cls, grid, df, n_jobs=1).run()
+    p = GridOptimizer(cls, grid, df, n_jobs=2).run()
+    keys = list(grid)
+    pd.testing.assert_frame_equal(
+        s.all_runs[keys + ["total_return"]].sort_values(keys).reset_index(drop=True),
+        p.all_runs[keys + ["total_return"]].sort_values(keys).reset_index(drop=True))
+    assert s.best_params == p.best_params
+
+
+def test_pickle_rebuild_does_not_reapply_an_overridden_bind():
+    import pickle
+    bound = _AddsRSI.bind([_SMAInd()])
+    names = [i.name for i in bound._indicators]
+    assert names == ["sma_crossover", "rsi"]
+    assert [i.name for i in pickle.loads(pickle.dumps(bound))._indicators] == names
+    assert pickle.loads(pickle.dumps(_NegOfBound)) is _NegOfBound
+
+
+@pytest.mark.parametrize("grid", [
+    {"fast": {5, 10}, "slow": [30]},
+    {"fast": [], "slow": [30]},
+    {"fast": np.array(5), "slow": [30]},
+    [{"fast": 5, "slow": 30}, {"fast": 10, "slow": 40, "stop_loss_pct": 0.5}],
+], ids=["set", "empty", "0d_array", "mixed_keys"])
+def test_grid_shape_errors(grid):
+    with pytest.raises(ValueError):
+        GridOptimizer(SMACross, grid, _make_trending())
+
+
+def test_one_shot_iterables_are_materialised_once():
+    """A range survives repeated use (walk-forward folds rebuild combos)."""
+    opt = GridOptimizer(SMACross, {"fast": range(5, 15, 5), "slow": [30]}, _make_trending())
+    assert opt._build_combinations() == opt._build_combinations()
+    assert opt.param_grid["fast"] == [5, 10]

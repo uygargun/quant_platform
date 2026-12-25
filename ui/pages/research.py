@@ -5,6 +5,7 @@ import os
 
 import streamlit as st
 
+from engine.notices import RESEARCH_NOTICE_IDS
 from ui import charts, components
 from ui.state import add_history, get_state
 
@@ -29,24 +30,27 @@ def render_research_results(out: dict, key_prefix: str = "res") -> None:
                     unsafe_allow_html=True)
     with c4:
         if out["selected"]:
-            best_rob = max(s["robustness"] for s in out["selected"])
-            rob_cls = "positive" if best_rob >= 70 else (
+            robs = [s["robustness"] for s in out["selected"] if s["robustness"] is not None]
+            best_rob = max(robs) if robs else None
+            rob_cls = "" if best_rob is None else "positive" if best_rob >= 70 else (
                 "negative" if best_rob < 50 else "neutral")
-            st.markdown(components.card_html("Best Robustness",
-                                             f"{best_rob:.0f}/100", rob_cls),
-                        unsafe_allow_html=True)
+            st.markdown(components.card_html(
+                "Best Robustness", "N/A" if best_rob is None else f"{best_rob:.0f}/100",
+                rob_cls), unsafe_allow_html=True)
         else:
             st.markdown(components.card_html("Best Robustness", "N/A", ""),
                         unsafe_allow_html=True)
 
     st.markdown("")
+    components.show_notices(*RESEARCH_NOTICE_IDS)
 
     if out["selected"]:
         st.markdown('<div class="section-header">Selected Strategies</div>',
                     unsafe_allow_html=True)
 
         sorted_selected = sorted(out["selected"],
-                                 key=lambda s: s["robustness"],
+                                 key=lambda s: (s["robustness"] is not None,
+                                                s["robustness"] or 0.0),
                                  reverse=True)
 
         for s in sorted_selected:
@@ -54,12 +58,21 @@ def render_research_results(out: dict, key_prefix: str = "res") -> None:
             badge_cls = decision.lower() if decision in (
                 "APPROVED", "REJECTED", "REVIEW") else ""
             rob = s["robustness"]
-            rob_color = "#3fb950" if rob >= 70 else (
+            rob_color = "#8b949e" if rob is None else "#3fb950" if rob >= 70 else (
                 "#d29922" if rob >= 50 else "#f85149")
+            dsr_txt = ("n/a" if s.get("pipeline_deflated_sharpe") is None
+                       else f"{s['pipeline_deflated_sharpe']:.3f}")
+            rob_txt = "n/a" if rob is None else f"{rob:.0f}/100"
+            hs = s.get("holdout_sharpe")
+            holdout_txt = "" if hs is None else (
+                f'<div><span style="color:#8b949e; font-size:0.75rem;">HOLDOUT SHARPE'
+                f'</span><br/><span style="font-weight:700; font-size:1.1rem; '
+                f'color:#c9d1d9;">{hs:+.3f}</span></div>')
             holdout_tag = (' <span style="background:#1f6feb; color:#fff; '
                            'padding:2px 8px; border-radius:4px; font-size:0.7rem; '
                            'font-weight:600; margin-left:8px;">HOLDOUT</span>'
                            if s["is_holdout"] else "")
+            holdout_tag = holdout_tag.replace(">HOLDOUT<", ">OOS<")
 
             st.markdown(f"""
             <div class="strat-card {badge_cls}">
@@ -88,18 +101,20 @@ def render_research_results(out: dict, key_prefix: str = "res") -> None:
                         </span>
                     </div>
                     <div>
-                        <span style="color:#8b949e; font-size:0.75rem;">DEFLATED SHARPE</span><br/>
+                        <span style="color:#8b949e; font-size:0.75rem;">
+                            DEFLATED SHARPE (PIPELINE)</span><br/>
                         <span style="font-weight:700; font-size:1.1rem; color:#c9d1d9;">
-                            {s['deflated_sharpe']:.3f}
+                            {dsr_txt}
                         </span>
                     </div>
+                    {holdout_txt}
                     <div style="flex:1;">
                         <span style="color:#8b949e; font-size:0.75rem;">ROBUSTNESS</span>
                         <span style="font-weight:700; font-size:0.85rem;
                               color:{rob_color}; float:right;">
-                            {rob:.0f}/100
+                            {rob_txt}
                         </span>
-                        {components.robustness_bar(rob)}
+                        {components.robustness_bar(rob or 0.0)}
                     </div>
                 </div>
             </div>
@@ -152,7 +167,7 @@ def render(tab, ctx: dict) -> None:
 
             rc5, rc6, rc7, rc8, rc9 = st.columns(5)
             with rc5:
-                r_min_ind = st.number_input("Min Indicators", value=2, min_value=1,
+                r_min_ind = st.number_input("Min Indicators", value=1, min_value=1,
                                             max_value=8, key="r_min_ind")
             with rc6:
                 r_max_ind = st.number_input("Max Indicators", value=4, min_value=1,

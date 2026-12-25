@@ -6,17 +6,21 @@ Params:
   signal_mode: str — "continuous" or "binary" (default "continuous")
 
 Signal logic:
-  Buy when close breaks above upper channel (highest high over period).
-  Sell when close breaks below lower channel (lowest low over period).
-  Continuous mode: scale signal by distance past channel / channel width.
-  Binary mode: +1/-1 on breakout, 0 inside channel.
+  Continuous mode: position of the close in the channel of bars t-period+1..t
+  (inclusive of bar t, as before), clipped to [-1, 1]: a channel-position
+  oscillator, not a breakout rule. The upper / lower / mid columns are this
+  channel.
+  Binary mode (A-09): stop-and-reverse breakout on the channel of the PRIOR
+  period bars (t-period .. t-1): long from a close strictly above its high
+  until a close strictly below its low, then short until a close strictly
+  above its high. An inclusive channel could never be broken by the close.
   Warmup period outputs 0.0.
 """
 from __future__ import annotations
 
 import pandas as pd
 
-from strategy.base import BaseStrategy
+from strategy.base import BaseStrategy, hold_positions
 
 
 class DonchianBreakout(BaseStrategy):
@@ -34,9 +38,9 @@ class DonchianBreakout(BaseStrategy):
         close = df["close"]
 
         if mode == "binary":
-            signal = pd.Series(0.0, index=df.index)
-            signal[close >= upper] = 1.0
-            signal[close <= lower] = -1.0
+            # Prior channel (A-09); a NaN channel compares False.
+            up, down = close > upper.shift(1), close < lower.shift(1)
+            signal = pd.Series(hold_positions(up, down, down, up), index=df.index)
         else:
             # Continuous: distance from midpoint normalized by half-width
             half_width = width / 2.0

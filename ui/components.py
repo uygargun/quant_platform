@@ -104,7 +104,16 @@ def show_metrics_grid(metrics: dict) -> None:
 
 # ─── Approval reasons ───────────────────────────────────────────────
 
+def show_notices(*ids: str) -> None:
+    """Show informational limitation notices (engine.notices) as captions."""
+    from engine.notices import research_notices
+    for n in research_notices(*ids):
+        st.caption(f"Note: {n['text']}")
+
+
 def show_approval_reasons(validation: dict) -> None:
+    from engine.notices import BACKTEST_NOTICE_IDS
+    show_notices(*BACKTEST_NOTICE_IDS)
     for r in validation.get("reasons", []):
         if r.startswith("+"):
             color = "#3fb950"
@@ -163,8 +172,12 @@ def robustness_bar(score: float) -> str:
 
 # ─── History card ────────────────────────────────────────────────────
 
-def history_card_html(entry: dict) -> str:
-    """Render a compact history card."""
+def history_card_html(entry: dict, status: str | None = None) -> str:
+    """Render a compact history card.
+
+    *status* (a run-status label) adds a small badge; without it the output
+    is unchanged.
+    """
     m = entry.get("metrics", {})
     metric_parts = []
     if "sharpe" in m and m["sharpe"] is not None:
@@ -193,6 +206,23 @@ def history_card_html(entry: dict) -> str:
     entry_label = _safe(entry.get('label', ''))
     entry_id = _safe(str(entry.get('id', '')))
     entry_ts = _safe(entry.get('timestamp', ''))
+
+    if status is not None:
+        badge = (' <span class="h-status" style="font-size:0.75rem; padding:1px 6px; '
+                 'border:1px solid #30363d; border-radius:8px; color:#8b949e;">'
+                 f'{_safe(status)}</span>')
+        return f"""
+    <div class="history-card">
+        <div class="h-top">
+            <div>
+                <span class="h-type {entry_type}">{entry_type}</span>
+                <span class="h-label">{entry_label}</span>{badge}
+            </div>
+            <span class="h-time">#{entry_id} &middot; {entry_ts}</span>
+        </div>
+        <div class="h-metrics">{metrics_html}</div>
+    </div>
+    """
 
     return f"""
     <div class="history-card">
@@ -240,3 +270,26 @@ def render_comparison_table(selected_runs: list[dict]) -> None:
 
     compare_df = pd.DataFrame(table_rows)
     st.dataframe(compare_df, use_container_width=True, hide_index=True)
+
+
+# ─── Deferred report export ──────────────────────────────────────────
+
+def report_download(generate_fn, filename: str, key: str) -> None:
+    """Render a button-gated HTML report export.
+
+    The report HTML is only generated when the user clicks Generate —
+    not on every rerun while results are on screen. ``generate_fn`` is a
+    zero-arg callable returning the HTML string; ``key`` must be unique
+    per page/run context.
+    """
+    gen_col, dl_col = st.columns([1, 1])
+    with gen_col:
+        if st.button("Generate Report", key=f"{key}_gen"):
+            st.session_state[f"{key}_html"] = generate_fn()
+    html = st.session_state.get(f"{key}_html")
+    if html:
+        with dl_col:
+            st.download_button(
+                "Download Report", html, filename, "text/html",
+                key=f"{key}_dl",
+            )

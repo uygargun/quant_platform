@@ -1,14 +1,14 @@
 # Quant Platform
 
-Institutional-style quantitative research and backtesting platform for data ingestion, point-in-time research workflows, strategy validation, optimization, Monte Carlo analysis, and experiment persistence.
+Institutional-style quantitative research and backtesting platform for data ingestion, research workflows, strategy validation, optimization, Monte Carlo analysis, and experiment persistence. It does not yet provide point-in-time data or lineage guarantees; see the [Quickstart limitations](quickstart.md#9-limitations).
 
 ## Architecture
 
 ```
 quant_platform/
-+-- config/            # BacktestConfig, cost models, position modes
++-- config/            # BacktestConfig, PositionMode, platform settings
 +-- data/              # Data ingestion, lake storage, catalog, validation
-+-- engine/            # Backtester, optimizer, monte carlo, metrics, risk manager
++-- engine/            # Backtester, cost models, optimizer, monte carlo, metrics, risk manager
 +-- indicators/        # Trend, momentum, mean-reversion, volatility indicators
 +-- models/            # Shared market and institutional contract models
 +-- research/          # Candidate strategy generation and research pipeline
@@ -16,8 +16,8 @@ quant_platform/
 +-- storage/           # SQLite-backed experiment store
 +-- strategy/          # SMACross, RSI, Donchian, ZScore, IndicatorCombo
 +-- api/               # FastAPI endpoints
-+-- ui/                # Streamlit dashboard (8 pages)
-+-- tests/             # 1200+ tests
++-- ui/                # Streamlit dashboard (10 tabs)
++-- tests/             # Unit, integration, accounting, validation tests
 ```
 
 ## Key Capabilities

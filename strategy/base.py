@@ -13,10 +13,43 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 
+import numpy as np
 import pandas as pd
+
+from models.data_requirements import DataField
+
+
+def hold_positions(enter_long, enter_short, exit_long, exit_short) -> np.ndarray:
+    """Stateful +1 / -1 / 0 position from per-bar boolean conditions.
+
+    An entry opens (or flips into) that side and takes priority over exits;
+    an open long closes on ``exit_long``, an open short on ``exit_short``;
+    otherwise the position is held. Causal: bar t uses bars <= t only.
+    """
+    el, es = np.asarray(enter_long, bool), np.asarray(enter_short, bool)
+    xl, xs = np.asarray(exit_long, bool), np.asarray(exit_short, bool)
+    out = np.zeros(len(el))
+    pos = 0.0
+    for t in range(len(el)):
+        if el[t]:
+            pos = 1.0
+        elif es[t]:
+            pos = -1.0
+        elif (pos > 0 and xl[t]) or (pos < 0 and xs[t]):
+            pos = 0.0
+        out[t] = pos
+    return out
 
 
 class BaseStrategy(ABC):
+
+    # Data the strategy needs beyond OHLC (A-new-1).
+    data_requirements: frozenset[DataField] = frozenset()
+
+    @classmethod
+    def data_requirement_sources(cls) -> dict[str, frozenset[DataField]]:
+        """Requirements per component, for error messages."""
+        return {f"strategy {cls.__name__}": cls.data_requirements}
 
     def __init__(self, params: dict | None = None):
         self.params = params or {}

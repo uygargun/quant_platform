@@ -133,6 +133,13 @@ class GridOptimizer:
     The all_runs DataFrame always contains every combination's scalar
     metrics regardless of top_n.
 
+    ``param_grid`` is {name: values} (values a list, range or array; a
+    tuple is a Bayesian range and is rejected, A-06) or an explicit list of
+    parameter dicts. With ``n_jobs > 1`` the workers are started with the
+    platform's default method (spawn on macOS/Windows), so a script that
+    runs the optimizer must guard its entry point with
+    ``if __name__ == "__main__":``.
+
     Usage:
         param_grid = {
             "fast": range(5, 30, 5),
@@ -154,7 +161,7 @@ class GridOptimizer:
         progress_callback: Callable[[int, int, dict], None] | None = None,
     ):
         self.strategy_cls = strategy_cls
-        self.param_grid = param_grid
+        self.param_grid = _check_grid(param_grid)
         self.df = df
         self.cfg = cfg or BacktestConfig()
         self.n_jobs = n_jobs
@@ -174,11 +181,14 @@ class GridOptimizer:
             # Single-threaded: include Result objects to avoid re-evaluation
             evaluated_iter = (self._evaluate_with_result(params) for params in combos)
         else:
+            # F-04: each worker receives the strategy, frame and config once
+            # (initializer); tasks carry only parameter dicts.
             n_workers = min(self.n_jobs, total, mp.cpu_count())
-            pool = mp.Pool(n_workers)
+            pool = mp.Pool(n_workers, initializer=_init_worker,
+                           initargs=(self.strategy_cls, self.df, self.cfg))
             try:
                 evaluated_iter = pool.map_async(
-                    self._evaluate_metrics, combos,
+                    _worker_evaluate, combos,
                 ).get(timeout=86400)
             except KeyboardInterrupt:
                 pool.terminate()
@@ -238,7 +248,7 @@ class GridOptimizer:
         )
 
         best_row = all_runs.iloc[best_idx]
-        best_params = _native_types({k: best_row[k] for k in self.param_grid})
+        best_params = _native_types({k: best_row[k] for k in combos[0]})
 
         # Retrieve Result objects: prefer cache (n_jobs==1), fall back to
         # re-evaluation (multiprocessing — Results can't cross process boundary)
@@ -257,12 +267,15 @@ class GridOptimizer:
         # Compute Deflated Sharpe Ratio when optimising on sharpe
         dsr = float("nan")
         if target == "sharpe":
-            from engine.metrics import kurtosis, skewness
+            from engine.metrics import effective_periods, kurtosis, skewness
             from engine.validation import deflated_sharpe
             eq = best_result.equity_curve
             rets = eq.pct_change().fillna(0.0)
             n_bars = len(rets)
-            grid_sharpe_std = float(all_runs["sharpe"].std()) if len(all_runs) > 1 else 1.0
+            # Dispersion is unknown with fewer than 2 completed trials: DSR is
+            # then NaN (not computed) unless n_trials == 1 (e_max = 0).
+            grid_sharpe_std = (float(all_runs["sharpe"].std()) if len(all_runs) > 1
+                     else float("nan"))
             dsr = deflated_sharpe(
                 observed_sharpe=float(best_row[target]),
                 n_bars=n_bars,
@@ -270,6 +283,7 @@ class GridOptimizer:
                 skew=skewness(rets),
                 kurt=kurtosis(rets),
                 sharpe_std=grid_sharpe_std,
+                periods_per_year=effective_periods(self.cfg.periods_per_year, eq.index),
             )
 
         if failures:
@@ -299,6 +313,8 @@ class GridOptimizer:
         )
 
     def _build_combinations(self) -> list[dict]:
+        if isinstance(self.param_grid, list):      # explicit combinations (E-05)
+            return [dict(c) for c in self.param_grid]
         keys = list(self.param_grid.keys())
         values = [list(self.param_grid[k]) for k in keys]
         return [dict(zip(keys, combo, strict=True)) for combo in itertools.product(*values)]
@@ -351,13 +367,64 @@ class GridOptimizer:
             }
 
 
+def _check_grid(param_grid):
+    """Validate a grid and return it normalised (A-06).
+
+    {name: values}: each values container must be a list, range or 1-d
+    array (converted to a list once, so iterators and orderings cannot
+    change between folds); tuples are Bayesian ranges, and sets, strings,
+    scalars and empty containers are rejected. An explicit list of
+    parameter dicts must be non-empty and every dict must have the same keys.
+    """
+    import numpy as np
+
+    if isinstance(param_grid, list):
+        if not param_grid or not all(isinstance(c, dict) for c in param_grid):
+            raise ValueError("an explicit grid must be a non-empty list of parameter dicts")
+        keys = set(param_grid[0])
+        if any(set(c) != keys for c in param_grid):
+            raise ValueError("every combination in an explicit grid must have the same keys")
+        return [dict(c) for c in param_grid]
+    out = {}
+    for name, values in param_grid.items():
+        ok = isinstance(values, (list, range)) or (isinstance(values, np.ndarray)
+                                                   and values.ndim == 1)
+        if not ok:
+            raise ValueError(
+                f"grid values for {name!r} must be a list, range or 1-d array of candidate "
+                f"values, got {type(values).__name__} {values!r} (a tuple is a Bayesian range)")
+        values = list(values)
+        if not values:
+            raise ValueError(f"grid values for {name!r} are empty")
+        out[name] = values
+    return out
+
+
+# Worker state for parallel grid search (F-04): set once per process.
+_WORKER: dict = {}
+
+
+def _init_worker(strategy_cls, df, cfg) -> None:
+    _WORKER.update(strategy_cls=strategy_cls, df=df, cfg=cfg)
+
+
+def _worker_evaluate(params: dict) -> dict:
+    """Scalar metrics of one combination in a pool worker (no Result)."""
+    opt = GridOptimizer.__new__(GridOptimizer)
+    opt.strategy_cls, opt.df, opt.cfg = _WORKER["strategy_cls"], _WORKER["df"], _WORKER["cfg"]
+    return opt._evaluate_metrics(params)
+
+
 def _native_types(d: dict) -> dict:
     """Cast numpy types to native Python for clean printing/serialization."""
     out = {}
     for k, v in d.items():
         if hasattr(v, "item"):
             v = v.item()
-        if isinstance(v, float) and v == int(v):
+        if v is None or (isinstance(v, float) and v != v):
+            # NaN from DataFrame means None (e.g. disabled stop_loss_pct)
+            v = None
+        elif isinstance(v, float) and v == int(v):
             v = int(v)
         out[k] = v
     return out

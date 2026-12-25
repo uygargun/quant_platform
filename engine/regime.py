@@ -47,7 +47,9 @@ def classify_regimes(
 
     Algorithm:
       1. Compute rolling volatility (std of returns over vol_lookback).
-      2. Compute expanding median vol as baseline.
+      2. Compute expanding median vol as baseline (causal, real rolling-vol
+         values only; bars without vol_lookback of them, or with baseline 0,
+         skip steps 3-4 and are never high_vol or low_vol).
       3. If bar vol > vol_high_threshold * median_vol -> "high_vol"
       4. If bar vol < vol_low_threshold * median_vol -> "low_vol"
       5. For remaining bars, compute Kaufman's Efficiency Ratio
@@ -71,16 +73,15 @@ def classify_regimes(
 
     # Rolling volatility
     min_vol_periods = max(2, vol_lookback // 2)
-    roll_vol = returns.rolling(vol_lookback, min_periods=min_vol_periods).std().fillna(0.0)
+    raw_vol = returns.rolling(vol_lookback, min_periods=min_vol_periods).std()
+    roll_vol = raw_vol.fillna(0.0)
 
-    # Expanding median vol (so early bars have a baseline)
-    median_vol = roll_vol.expanding(min_periods=vol_lookback).median()
-    overall_median = roll_vol.median()
-    median_vol = median_vol.fillna(overall_median)
-
-    # Guard against zero median
-    if overall_median <= 0:
-        return pd.Series("mean_reversion", index=prices.index)
+    # Expanding median vol as the baseline (R-2: causal only). It counts real
+    # rolling-vol values only (not the warm-up fill), and needs vol_lookback
+    # of them. Bars without a baseline, or whose baseline is 0, are never
+    # vol-classified (not even high_vol); no whole-series fill or guard.
+    median_vol = raw_vol.expanding(min_periods=vol_lookback).median()
+    has_baseline = median_vol > 0
 
     # Kaufman Efficiency Ratio for trend detection
     net_move = close.diff(trend_lookback).abs()
@@ -93,8 +94,8 @@ def classify_regimes(
     # Classify — volatility regimes take priority
     regimes = pd.Series("mean_reversion", index=prices.index, dtype=object)
 
-    high_vol_mask = roll_vol > vol_high_threshold * median_vol
-    low_vol_mask = roll_vol < vol_low_threshold * median_vol
+    high_vol_mask = has_baseline & (roll_vol > vol_high_threshold * median_vol)
+    low_vol_mask = has_baseline & (roll_vol < vol_low_threshold * median_vol)
     regimes[high_vol_mask] = "high_vol"
     regimes[low_vol_mask] = "low_vol"
 
@@ -133,11 +134,11 @@ def per_regime_metrics(
     For each regime, extracts the return sub-series (only bars where that
     regime is active), then computes Sharpe, drawdown, volatility, etc.
 
-    Because regime returns are non-contiguous (scattered bars with gaps),
-    the annualization factor for each regime is scaled by its bar fraction:
-    ``regime_periods = bar_fraction * global_periods``.  This ensures that
-    a regime covering 30% of the data gets 30% of the annualization factor,
-    producing statistically meaningful Sharpe and volatility numbers.
+    Sharpe and volatility are the standard annualized statistics of the
+    regime's own per-bar returns with the full annualization factor P
+    (G-02, user decision 2026-12-20), so they are comparable across regimes
+    and with the overall Sharpe. (Previously P was scaled by the regime's bar
+    fraction, a "per-year contribution" rather than a Sharpe.)
 
     Args:
         equity_curve: Full equity curve.
@@ -162,7 +163,6 @@ def per_regime_metrics(
             continue
 
         bar_fraction = count / n_total
-        regime_periods = max(1, int(round(bar_fraction * periods)))
         regime_returns = returns[mask]
 
         # Build a synthetic equity curve for drawdown calculation
@@ -173,9 +173,9 @@ def per_regime_metrics(
             bar_count=count,
             bar_fraction=bar_fraction,
             total_return=float((1 + regime_returns).prod() - 1),
-            sharpe=m.sharpe(regime_returns, risk_free, periods=regime_periods),
+            sharpe=m.sharpe(regime_returns, risk_free, periods=periods),
             max_drawdown=m.max_drawdown(regime_equity),
-            volatility=m.volatility(regime_returns, periods=regime_periods),
+            volatility=m.volatility(regime_returns, periods=periods),
         )
 
     return results
@@ -198,10 +198,16 @@ def regime_stability_score(regime_metrics: dict[str, RegimeMetrics]) -> float:
     would suggest.
 
     If fewer than 2 regimes have data, returns 1.0 (no basis to judge).
+    NaN when the CV is undefined: the unweighted |mean| regime Sharpe is
+    below REGIME_CV_MIN_MEAN (the rule ``regime_sharpe_cv`` applies), or the
+    weighted mean is exactly 0.
     """
     metrics_list = list(regime_metrics.values())
     if len(metrics_list) < 2:
         return 1.0
+
+    if regime_sharpe_cv(regime_metrics) is None:
+        return float("nan")  # C-07: same "undefined near a zero mean" rule as approval
 
     sharpes = np.array([rm.sharpe for rm in metrics_list])
     weights = np.array([rm.bar_fraction for rm in metrics_list])
@@ -211,11 +217,31 @@ def regime_stability_score(regime_metrics: dict[str, RegimeMetrics]) -> float:
     variance = float(np.dot(weights, (sharpes - mu) ** 2))
     sigma = np.sqrt(variance)
 
-    if abs(mu) < 1e-10:
-        return 0.5  # all near zero — consistent but uninformative
+    if abs(mu) < 1e-12:
+        return float("nan")
 
     cv = abs(sigma / mu)
     return 1.0 / (1.0 + cv)
+
+
+# C-07: below this |mean regime Sharpe| (annualized) the coefficient of
+# variation sigma / |mu| is not meaningful (it explodes as mu -> 0), so it is
+# reported as undefined (None / NaN) instead of as extreme instability.
+REGIME_CV_MIN_MEAN = 0.1
+
+
+def regime_sharpe_cv(regime_metrics: dict[str, RegimeMetrics]) -> float | None:
+    """Unweighted CV of the per-regime Sharpes (approval evidence).
+
+    None with fewer than 2 regimes or when |mean Sharpe| < REGIME_CV_MIN_MEAN.
+    """
+    if len(regime_metrics) < 2:
+        return None
+    sharpes = np.array([rm.sharpe for rm in regime_metrics.values()], dtype=float)
+    mu = float(np.mean(sharpes))
+    if not np.isfinite(mu) or abs(mu) < REGIME_CV_MIN_MEAN:
+        return None
+    return float(abs(np.std(sharpes) / mu))
 
 
 # ================================================================== #
@@ -225,18 +251,22 @@ def regime_stability_score(regime_metrics: dict[str, RegimeMetrics]) -> float:
 @dataclass
 class RobustnessBreakdown:
     """Component scores and final robustness score."""
-    deflated_sharpe_score: float      # 0-100
-    permutation_score: float          # 0-100
-    oos_degradation_score: float      # 0-100
-    cost_sensitivity_score: float     # 0-100
-    regime_stability_score: float     # 0-100
-    total_score: float                # 0-100 (weighted average)
-    grade: str                        # A/B/C/D/F
+    # Each 0-100, or None when that component was not tested (A-20 / C-07).
+    deflated_sharpe_score: float | None
+    permutation_score: float | None
+    oos_degradation_score: float | None
+    cost_sensitivity_score: float | None
+    regime_stability_score: float | None
+    total_score: float | None         # weighted mean of tested components; None if none
+    grade: str | None                 # A/B/C/D/F, None if nothing tested
 
     def summary(self) -> str:
-        lines = [
-            f"--- Robustness Score: {self.total_score:.0f}/100 ({self.grade}) ---"
-        ]
+        if self.total_score is None:
+            lines = ["--- Robustness Score: n/a (no component tested) ---"]
+        else:
+            lines = [
+                f"--- Robustness Score: {self.total_score:.0f}/100 ({self.grade}) ---"
+            ]
         components = [
             ("Deflated Sharpe", self.deflated_sharpe_score),
             ("Permutation Test", self.permutation_score),
@@ -245,6 +275,9 @@ class RobustnessBreakdown:
             ("Regime Stability", self.regime_stability_score),
         ]
         for name, score in components:
+            if score is None:
+                lines.append(f"  {name:<22s} {'not tested':>28s}")
+                continue
             filled = int(score / 5)
             bar = "#" * filled + "-" * (20 - filled)
             lines.append(f"  {name:<22s} [{bar}] {score:5.1f}")
@@ -258,25 +291,28 @@ def robustness_score(
     oos_ratio: float = float("nan"),
     breakeven_bps: float | None = None,
     regime_metrics: dict[str, RegimeMetrics] | None = None,
-    commission_bps: float = 7.0,
+    commission_bps: float | None = None,
     weights: dict[str, float] | None = None,
 ) -> RobustnessBreakdown:
     """Compute a 0-100 robustness score from validation components.
 
-    Each component is mapped to 0-100, then combined with weights.
-    Missing components (NaN) get a neutral score of 50.
+    Each tested component is mapped to 0-100; the total is their weighted
+    mean with the weights renormalised over the tested components. A
+    component that was not tested is excluded (score None), never scored
+    as a neutral 50 or a pass (A-20 / C-07, user decision 2026-12-20); the
+    total is None when nothing was tested.
 
     Args:
-        deflated_sharpe:   DSR probability [0, 1]. > 0.95 is strong.
-        permutation_pvalue: p-value [0, 1]. < 0.05 is significant.
-        oos_ratio:         IS->OOS Sharpe degradation ratio. > 0.8 is robust.
-        breakeven_bps:     Cost at which metric hits zero. None = never crosses.
-        regime_metrics:    Per-regime metrics dict from per_regime_metrics().
-        commission_bps:    Current commission + slippage in bps (for cost score).
+        deflated_sharpe:   DSR probability [0, 1]; NaN = not computed.
+        permutation_pvalue: p-value [0, 1]; NaN = not run.
+        oos_ratio:         IS->OOS ratio; NaN = not applicable / not run.
+        breakeven_bps:     Cost at which the metric hits zero. None = cost
+                           sensitivity not tested; inf = never crosses zero.
+        regime_metrics:    Per-regime metrics (>= 2 regimes to be tested).
+        commission_bps:    Effective cost actually paid, bps of traded
+                           notional (``Result.effective_cost_bps``). The
+                           breakeven margin needs it (> 0) unless inf.
         weights:           Optional custom weights {component_name: weight}.
-
-    Returns:
-        RobustnessBreakdown with component scores and total.
     """
     default_weights = {
         "deflated_sharpe": 0.25,
@@ -287,16 +323,16 @@ def robustness_score(
     }
     w = weights or default_weights
 
+    def _finite(x) -> bool:
+        return x is not None and np.isfinite(x)
+
     # 1. Deflated Sharpe: DSR probability -> score
-    if np.isnan(deflated_sharpe):
-        dsr_score = 50.0
-    else:
-        dsr_score = float(np.clip(deflated_sharpe * 100, 0, 100))
+    dsr_score = (float(np.clip(deflated_sharpe * 100, 0, 100))
+                 if _finite(deflated_sharpe) else None)
 
     # 2. Permutation p-value: lower is better
-    if np.isnan(permutation_pvalue):
-        perm_score = 50.0
-    else:
+    perm_score = None
+    if _finite(permutation_pvalue):
         p = float(np.clip(permutation_pvalue, 0, 1))
         if p <= 0.05:
             perm_score = 100 - (p / 0.05) * 25
@@ -304,43 +340,47 @@ def robustness_score(
             perm_score = max(0.0, 75 * (1 - (p - 0.05) / 0.45))
 
     # 3. OOS degradation ratio: higher is better
-    if np.isnan(oos_ratio):
-        oos_score = 50.0
-    else:
-        oos_score = float(np.clip(oos_ratio * 100, 0, 100))
+    oos_score = float(np.clip(oos_ratio * 100, 0, 100)) if _finite(oos_ratio) else None
 
-    # 4. Cost sensitivity: breakeven_bps / commission_bps ratio
-    if breakeven_bps is None:
-        cost_score = 100.0  # never crosses zero = very robust
-    elif commission_bps <= 0:
-        cost_score = 50.0
-    else:
-        ratio = breakeven_bps / commission_bps
-        if ratio >= 5:
-            cost_score = 100.0
-        elif ratio >= 1:
-            cost_score = 20 + 80 * (ratio - 1) / 4
-        else:
-            cost_score = max(0.0, 20 * ratio)
+    # 4. Cost sensitivity: breakeven_bps / effective cost
+    cost_score = None
+    # Only +inf (never crosses) or a finite breakeven is a tested result;
+    # None, NaN and -inf are untested.
+    if breakeven_bps is not None and (breakeven_bps == float("inf")
+                                      or np.isfinite(breakeven_bps)):
+        if breakeven_bps == float("inf"):
+            cost_score = 100.0  # tested, never crosses zero
+        elif _finite(commission_bps) and commission_bps > 0:
+            ratio = breakeven_bps / commission_bps
+            if ratio >= 5:
+                cost_score = 100.0
+            elif ratio >= 1:
+                cost_score = 20 + 80 * (ratio - 1) / 4
+            else:
+                cost_score = max(0.0, 20 * ratio)
 
-    # 5. Regime stability
+    # 5. Regime stability (undefined with < 2 regimes or mean Sharpe ~ 0)
+    regime_score = None
     if regime_metrics is not None and len(regime_metrics) >= 2:
         rs = regime_stability_score(regime_metrics)
-        regime_score = float(rs * 100)
-    else:
-        regime_score = 50.0
+        if np.isfinite(rs):
+            regime_score = float(rs * 100)
 
-    # Weighted total
-    total = (
-        w.get("deflated_sharpe", 0.25) * dsr_score
-        + w.get("permutation", 0.20) * perm_score
-        + w.get("oos_degradation", 0.25) * oos_score
-        + w.get("cost_sensitivity", 0.15) * cost_score
-        + w.get("regime_stability", 0.15) * regime_score
-    )
+    parts = {
+        "deflated_sharpe": dsr_score,
+        "permutation": perm_score,
+        "oos_degradation": oos_score,
+        "cost_sensitivity": cost_score,
+        "regime_stability": regime_score,
+    }
+    tested = {k: v for k, v in parts.items() if v is not None and w.get(k, 0) > 0}
+    wsum = sum(w[k] for k in tested)
+    total = sum(w[k] * v for k, v in tested.items()) / wsum if wsum > 0 else None
 
     # Grade
-    if total >= 80:
+    if total is None:
+        grade = None
+    elif total >= 80:
         grade = "A"
     elif total >= 65:
         grade = "B"

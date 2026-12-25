@@ -11,45 +11,39 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+_SECONDS_PER_YEAR = 365.25 * 86400
+
 
 def infer_periods(index: pd.Index) -> int:
-    """Infer annualization factor from an index.
+    """Infer the annualization factor as the index's empirical bar rate (B-06):
 
-    Uses trading-day-aware logic:
-      - Daily bars → 252 (standard trading days).
-      - Weekly bars → 52.
-      - Monthly+ bars → 12.
-      - Intraday bars → bars_per_trading_day × 252.
+        periods = (bars - 1) / years elapsed,   1 year = 365.25 days
 
-    Falls back to 252 if inference fails (non-datetime index, < 2 points, etc.).
-    For asset classes with non-standard calendars (e.g. crypto = 365 trading
-    days), use BacktestConfig.periods_per_year for explicit control.
+    This adapts to any calendar: about 6,250 for 24x5 FX hourly, 365 for
+    crypto daily, about 252 for equity daily (holidays included). Samples
+    shorter than a week overstate it (no weekend inside the span), and FX
+    daily counts Sunday-stub bars (see B-13). For explicit control set
+    BacktestConfig.periods_per_year.
+
+    The rate uses only the first and last timestamps, so one stray endpoint
+    bar far from the rest distorts it. Raises on an unsorted or duplicated
+    index (the rate would be silently wrong). Falls back to 252 if inference
+    is impossible (non-datetime index, < 2 points).
     """
     if not isinstance(index, pd.DatetimeIndex) or len(index) < 2:
         return 252
-    median_delta = pd.Series(index).diff().dropna().median()
-    seconds = median_delta.total_seconds()
-    if seconds <= 0:
+    if not index.is_monotonic_increasing or index.has_duplicates:
+        raise ValueError("infer_periods needs a sorted index without duplicate timestamps")
+    span = (index[-1] - index[0]).total_seconds()
+    if span <= 0:
         return 252
+    return max(1, int(round((len(index) - 1) * _SECONDS_PER_YEAR / span)))
 
-    # Daily or longer bars: fixed trading-day conventions
-    if seconds >= 43200:  # >= 12 hours
-        if seconds < 432000:  # < 5 days → daily
-            return 252
-        if seconds < 864000:  # < 10 days → weekly
-            return 52
-        return 12  # monthly or longer
 
-    # Intraday: count actual bars per trading day from the data,
-    # then annualize with 252.  This naturally adapts to the market
-    # hours present in the data (e.g. 6.5h equity vs 24h FX).
-    trading_dates = index.normalize().unique()
-    n_trading_days = len(trading_dates)
-    if n_trading_days > 0:
-        bars_per_trading_day = len(index) / n_trading_days
-        return max(1, int(round(bars_per_trading_day * 252)))
-
-    return 252
+def effective_periods(periods_per_year: int, index: pd.Index) -> int:
+    """The annualization factor actually used: the configured value if > 0,
+    else infer_periods(index). Pass this to the Sharpe inference functions."""
+    return periods_per_year if periods_per_year > 0 else infer_periods(index)
 
 
 def sharpe(returns: pd.Series, risk_free: float = 0.0, periods: int = 0) -> float:
@@ -64,15 +58,16 @@ def sharpe(returns: pd.Series, risk_free: float = 0.0, periods: int = 0) -> floa
 
 
 def sortino(returns: pd.Series, risk_free: float = 0.0, periods: int = 0) -> float:
-    """Annualized Sortino ratio — penalizes downside volatility only."""
+    """Annualized Sortino ratio: mean excess return / target downside
+    deviation, sqrt(mean(min(r - MAR, 0)^2)) over ALL observations, MAR =
+    risk_free / periods (C-03). 0.0 when there is no downside."""
     if periods <= 0:
         periods = infer_periods(returns.index)
-    excess = returns - risk_free / periods
-    downside = excess[excess < 0]
-    down_std = downside.std()
-    if down_std == 0 or np.isnan(down_std):
+    excess = (returns - risk_free / periods).dropna()   # NaN skipped, as in sharpe()
+    down_dev = float(np.sqrt(np.mean(np.minimum(excess.to_numpy(), 0.0) ** 2)))
+    if down_dev == 0 or np.isnan(down_dev):
         return 0.0
-    return float(excess.mean() / down_std * np.sqrt(periods))
+    return float(excess.mean() / down_dev * np.sqrt(periods))
 
 
 def max_drawdown(equity: pd.Series) -> float:
@@ -208,3 +203,94 @@ def information_ratio(
     if te == 0 or np.isnan(te):
         return 0.0
     return float(excess.mean() / te * np.sqrt(periods))
+
+
+# ── Standard metric bundle ───────────────────────────────────────────
+
+_SUMMARY_FMT = {
+    "total_return":  "{:>+10.2%}",
+    "cagr":          "{:>+10.2%}",
+    "sharpe":        "{:>10.2f}",
+    "sortino":       "{:>10.2f}",
+    "max_drawdown":  "{:>+10.2%}",
+    "volatility":    "{:>10.2%}",
+    "win_rate":      "{:>10.2%}",
+    "profit_factor": "{:>10.2f}",
+    "avg_trade":     "{:>+10.2f}",
+    "total_trades":  "{:>10d}",
+    "turnover":      "{:>10.2f}",
+}
+
+
+def round_trip_pnls(trades: pd.DataFrame) -> pd.Series:
+    """Net P&L per round trip: fill rows grouped by (asset, entry_time, side)."""
+    if len(trades) == 0:
+        return pd.Series(dtype=float)
+    keys = [c for c in ("asset", "entry_time", "side") if c in trades.columns]
+    return trades.groupby(keys, sort=False, dropna=False)["pnl"].sum().reset_index(drop=True)
+
+
+def compute_standard_metrics(
+    equity_curve: pd.Series,
+    trades: pd.DataFrame,
+    initial_capital: float,
+    risk_free: float = 0.0,
+    periods_per_year: int = 0,
+    benchmark_equity: pd.Series | None = None,
+    traded_notional: float | None = None,
+) -> dict:
+    """Compute the standard metric bundle every engine entry point reports.
+
+    Trade statistics (total_trades, win_rate, profit_factor, avg_trade) are
+    computed on ROUND TRIPS (B-02): the fill rows of one position from entry
+    until flat or flip share (asset, entry_time, side) and their P&L is summed.
+    A position still open at the end counts with its realized part only.
+    ``turnover`` (when *traded_notional* is given) = traded notional / mean
+    equity, annualized: x P / bars.
+
+    Benchmark-relative metrics (alpha, beta, information ratio, tracking
+    error) are included only when *benchmark_equity* is given.
+    """
+    returns = equity_curve.pct_change().fillna(0.0)
+    trade_pnls = round_trip_pnls(trades)
+    periods = (
+        periods_per_year if periods_per_year > 0
+        else infer_periods(equity_curve.index)
+    )
+    metrics = {
+        "total_return":  float(equity_curve.iloc[-1] / initial_capital - 1),
+        "cagr":          cagr(equity_curve),
+        "sharpe":        sharpe(returns, risk_free, periods=periods),
+        "sortino":       sortino(returns, risk_free, periods=periods),
+        "max_drawdown":  max_drawdown(equity_curve),
+        "volatility":    volatility(returns, periods=periods),
+        "win_rate":      win_rate(trade_pnls),
+        "profit_factor": profit_factor(trade_pnls),
+        "avg_trade":     avg_trade(trade_pnls),
+        "total_trades":  len(trade_pnls),
+    }
+    if traded_notional is not None:
+        mean_eq = float(equity_curve.mean()) if len(equity_curve) else 0.0
+        metrics["turnover"] = (
+            float(traded_notional / mean_eq * periods / len(equity_curve))
+            if mean_eq > 0 else 0.0
+        )
+    if benchmark_equity is not None:
+        bench_returns = benchmark_equity.pct_change().fillna(0.0)
+        metrics.update({
+            "alpha":             alpha(returns, bench_returns, risk_free, periods),
+            "beta":              beta(returns, bench_returns),
+            "information_ratio": information_ratio(returns, bench_returns, periods),
+            "tracking_error":    tracking_error(returns, bench_returns, periods),
+        })
+    return metrics
+
+
+def format_metric_lines(metrics: dict, indent: str = "  ") -> list[str]:
+    """Format the standard metrics as aligned display lines."""
+    lines = []
+    for key, template in _SUMMARY_FMT.items():
+        if key in metrics:
+            label = key.replace("_", " ").title()
+            lines.append(f"{indent}{label:<20s}{template.format(metrics[key])}")
+    return lines

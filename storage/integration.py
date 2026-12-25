@@ -89,8 +89,16 @@ def auto_persist(
     response,
     *,
     tags: list[str] | None = None,
+    request=None,
+    config=None,
+    overrides_used: bool = False,
+    data_identity_pre: dict | None = None,
 ) -> str | None:
     """Persist a service response if the store is enabled.
+
+    *request*, *config*, *overrides_used* and *data_identity_pre* (the
+    source data hash taken before the run) are passed to ``RunStore.save``
+    for the reproducible run manifest (A-22).
 
     Returns the run_id on success, None if persistence is disabled
     or if an error occurs (errors are logged, never raised — persistence
@@ -101,7 +109,9 @@ def auto_persist(
         return None
 
     try:
-        run_id = store.save(response, tags=tags)
+        run_id = store.save(response, tags=tags, request=request, config=config,
+                            overrides_used=overrides_used,
+                            data_identity_pre=data_identity_pre)
         return run_id
     except Exception:
         logger.warning(

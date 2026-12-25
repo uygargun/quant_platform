@@ -23,6 +23,7 @@ _log = logging.getLogger(__name__)
 from config import BacktestConfig
 from engine.backtest import Backtester, Result
 from engine.optimizer import _CONFIG_PARAMS, OptimizationResult, _native_types, _TopNHeap
+from models.institutional import TrialAccounting
 from strategy.base import BaseStrategy
 
 try:
@@ -87,6 +88,7 @@ class BayesianOptimizer:
         pruning: bool = True,
         early_stopping_rounds: int | None = None,
         seed: int | None = None,
+        manual_reruns: int = 0,
     ) -> OptimizationResult:
         """Run Bayesian optimization and return ``OptimizationResult``.
 
@@ -107,6 +109,9 @@ class BayesianOptimizer:
             ``None`` = no early stopping.
         seed : int, optional
             Random seed for the TPE sampler.
+        manual_reruns : int
+            Extra trials run manually outside this optimizer; added to the
+            trial count when deflating the Sharpe ratio.
 
         Returns
         -------
@@ -126,10 +131,15 @@ class BayesianOptimizer:
         # Suppress Optuna's verbose trial-by-trial logging
         optuna.logging.set_verbosity(optuna.logging.WARNING)
 
+        # A-19d: a backtest reports no intermediate values, so a pruner can
+        # never act; the flag is accepted for compatibility and has no effect.
+        if pruning:
+            _log.warning("Bayesian optimization: pruning has no effect (backtests report "
+                         "no intermediate values); ignored")
         study = optuna.create_study(
             direction=direction,
             sampler=sampler,
-            pruner=optuna.pruners.MedianPruner() if pruning else optuna.pruners.NopPruner(),
+            pruner=optuna.pruners.NopPruner(),
         )
 
         # Shared mutable state for the objective closure.
@@ -138,8 +148,8 @@ class BayesianOptimizer:
         # (TOCTOU), heap/trial_results get concurrent mutations.
         _lock = threading.Lock()
         all_rows: list[dict] = []
-        heap = _TopNHeap(self.top_n)
-        trial_results: dict[int, Result] = {}
+        heap = _TopNHeap(self.top_n)       # F-05 / A-19c: only top_n Results kept
+        failures: list[dict] = []
 
         # Early stopping callback
         callbacks = []
@@ -150,17 +160,25 @@ class BayesianOptimizer:
 
         def objective(trial: Trial) -> float:
             params = self._suggest_params(trial)
-            metrics_row, result = self._evaluate(params)
+            try:
+                metrics_row, result = self._evaluate(params)
+            except Exception as exc:  # A-19a: record the failed trial, keep going
+                with _lock:
+                    failures.append({"params": params, "error_type": type(exc).__name__,
+                                     "error": str(exc)})
+                raise optuna.TrialPruned() from exc
             value = metrics_row[target]
 
             if math.isnan(value) or math.isinf(value):
-                raise optuna.TrialPruned()
+                with _lock:
+                    failures.append({"params": params, "error_type": "NonFiniteMetric",
+                                     "error": f"{target} = {value}"})
+                raise optuna.TrialPruned()   # counted as attempted (A-19b)
 
             with _lock:
                 idx = len(all_rows)
                 all_rows.append(metrics_row)
                 heap.push(value, result, idx, maximize)
-                trial_results[idx] = result
 
             return value
 
@@ -196,32 +214,39 @@ class BayesianOptimizer:
             {k: best_row[k] for k in self.param_space}
         )
 
-        # Retrieve best Result — prefer heap, fall back to trial_results
-        retained = heap.get_results_by_index()
-        best_result = retained.get(best_idx) or trial_results[best_idx]
+        # The best trial is always among the top_n kept in the heap.
+        best_result = heap.get_results_by_index()[best_idx]
 
-        # Deflated Sharpe Ratio
+        # Deflated Sharpe Ratio over ALL attempted trials (A-19b): failed and
+        # non-finite trials were tried too.
         dsr = float("nan")
         n_completed = len(all_rows)
+        n_attempted = len(study.trials)
         if target == "sharpe":
-            from engine.metrics import kurtosis, skewness
+            from engine.metrics import effective_periods, kurtosis, skewness
             from engine.validation import deflated_sharpe
             eq = best_result.equity_curve
             rets = eq.pct_change().fillna(0.0)
             n_bars = len(rets)
-            trial_sharpe_std = float(all_runs["sharpe"].std()) if len(all_runs) > 1 else 1.0
+            # Dispersion is unknown with fewer than 2 completed trials: DSR is
+            # then NaN (not computed) unless n_trials == 1 (e_max = 0).
+            trial_sharpe_std = (float(all_runs["sharpe"].std()) if len(all_runs) > 1
+                     else float("nan"))
             dsr = deflated_sharpe(
                 observed_sharpe=float(best_row[target]),
                 n_bars=n_bars,
-                n_trials=n_completed,
+                n_trials=n_attempted + manual_reruns,
                 skew=skewness(rets),
                 kurt=kurtosis(rets),
                 sharpe_std=trial_sharpe_std,
+                periods_per_year=effective_periods(self.cfg.periods_per_year, eq.index),
             )
 
         _log.info(
-            "Bayesian optimization complete: %d trials, best %s=%.4f, params=%s",
-            n_completed, target, float(best_row[target]), best_params,
+            "Bayesian optimization complete: %d trials (%d completed, %d failed), "
+            "best %s=%.4f, params=%s",
+            n_attempted, n_completed, len(failures), target, float(best_row[target]),
+            best_params,
         )
 
         # Sort all_runs by target for display consistency
@@ -236,8 +261,11 @@ class BayesianOptimizer:
             best_metric=float(best_row[target]),
             best_result=best_result,
             all_runs=all_runs,
-            n_trials=n_completed,
+            n_trials=n_attempted,
             deflated_sharpe=dsr,
+            trial_accounting=TrialAccounting(bayesian_trials=n_attempted,   # A-19e / E-04
+                                             manual_reruns=manual_reruns),
+            failures=failures,
         )
 
     # ── Parameter suggestion ─────────────────────────────────────────
@@ -285,7 +313,15 @@ class BayesianOptimizer:
         """Run one backtest, return (flat metrics dict, full Result)."""
         strategy_params = {k: v for k, v in params.items() if k not in _CONFIG_PARAMS}
         config_overrides = {k: v for k, v in params.items() if k in _CONFIG_PARAMS}
-        cfg = dataclasses.replace(self.cfg, **config_overrides) if config_overrides else self.cfg
+        if config_overrides:
+            # Convert "None" string or NaN back to actual None for optional fields
+            for k in list(config_overrides):
+                v = config_overrides[k]
+                if v is None or (isinstance(v, float) and v != v):
+                    config_overrides[k] = None
+            cfg = dataclasses.replace(self.cfg, **config_overrides)
+        else:
+            cfg = self.cfg
         strategy = self.strategy_cls(strategy_params)
         signals = strategy(self.df)
         result = Backtester(cfg).run(self.df, signals)

@@ -21,6 +21,7 @@ import sys
 
 import numpy as np
 import pandas as pd
+import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
@@ -674,3 +675,81 @@ class TestChecksCounting:
         v = StrategyValidator()
         dec = v.validate(ValidationEvidence())
         assert dec.n_checks_run == 0
+
+
+# ── Batch B8: A-21 / A-28 / C-07 ─────────────────────────────────────
+
+def _sample_path():
+    return os.path.join(os.path.dirname(__file__), "..", "data", "sample.csv")
+
+
+def test_in_sample_backtest_claims_no_oos_or_trial_evidence():
+    """A-21: a single in-sample backtest has no OOS segment and no trial
+    accounting; the decision must not list them as present (old: '+ Trial
+    accounting present', '+ Out-of-sample validation present'). In research
+    mode they are required and missing -> listed as missing."""
+    from services import STRATEGIES
+    from services.backtest_service import BacktestService
+    from services.requests import BacktestRequest
+    req = BacktestRequest(strategy_name="sma_cross", data_path=_sample_path(),
+                          params={"fast": 3, "slow": 5}, validate=True)
+    reasons = BacktestService(STRATEGIES).run(req).validation["reasons"]
+    assert not any("Out-of-sample" in r or "Trial accounting" in r for r in reasons)
+
+
+def test_walkforward_approval_sees_regimes():
+    """A-28: from_walkforward on a fresh result (regimes not yet classified)
+    uses regime_breakdown; old code read _regimes (None) -> no evidence."""
+    from engine.walkforward import WalkForwardOptimizer
+    from services.data_service import load_file
+    from strategy import SMACross
+    df = load_file(os.path.join(os.path.dirname(__file__), "..", "data", "btc_daily_2025.csv"))
+    wf = WalkForwardOptimizer(SMACross, {"fast": [5, 10], "slow": [30]}, df,
+                              train_bars=120, test_bars=60).run(target="sharpe")
+    ev = StrategyValidator.from_walkforward(wf)
+    rb = wf.regime_breakdown
+    assert ev.n_regimes_total == len(rb) >= 2
+    assert ev.n_regimes_profitable == sum(m.sharpe > 0 for m in rb.values())
+
+
+def test_from_result_uses_effective_cost_for_the_cost_margin():
+    """C-07: a run paying 20 bps effective (flat 20 bps) with breakeven
+    25 bps has margin 1.25 < 1.5 -> reject. Old code divided by the default
+    7 bps -> margin 3.6 -> 'Wide cost margin'."""
+    from config import BacktestConfig
+    from engine.backtest import Backtester
+    from engine.costs import FlatCost
+    idx = pd.date_range("2024-01-01", periods=60, freq="D")
+    c = 100 + np.arange(60.0)
+    px = pd.DataFrame({"open": c, "high": c + 1, "low": c - 1, "close": c, "volume": 1e6},
+                      index=idx)
+    sig = pd.DataFrame({"signal": np.where(np.arange(60) % 10 < 5, 1.0, 0.0)}, index=idx)
+    res = Backtester(BacktestConfig(cost_model=FlatCost(bps=20.0))).run(px, sig)
+    ev = StrategyValidator.from_result(res, breakeven_bps=25.0)
+    assert ev.commission_bps == pytest.approx(20.0, rel=1e-9)
+    d = StrategyValidator().validate(ev)
+    assert any("Insufficient cost margin" in r for r in d.reasons)
+
+
+def test_research_mode_backtest_lists_evidence_as_missing(monkeypatch):
+    """A-21, research mode: trial accounting and OOS validation are required
+    and absent for a single backtest -> listed as missing (reject). The
+    dataset gate (research mode needs a lake snapshot) is bypassed by
+    preparing the run as non-research; the validation step still sees
+    research_mode=True."""
+    import dataclasses
+
+    from services import STRATEGIES
+    from services.backtest_service import BacktestService
+    from services.requests import BacktestRequest
+    real = BacktestService._prepare
+
+    def prepare(self, req, overrides=None):
+        return real(self, dataclasses.replace(req, research_mode=False), overrides)
+
+    monkeypatch.setattr(BacktestService, "_prepare", prepare)
+    req = BacktestRequest(strategy_name="sma_cross", data_path=_sample_path(),
+                          params={"fast": 3, "slow": 5}, validate=True, research_mode=True)
+    reasons = BacktestService(STRATEGIES).run(req).validation["reasons"]
+    assert "- Missing required institutional evidence: Trial accounting" in reasons
+    assert "- Missing required institutional evidence: Out-of-sample validation" in reasons

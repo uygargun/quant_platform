@@ -4,9 +4,22 @@ Schema:
     runs         — one row per experiment (backtest, optimization, etc.)
     artifacts/   — Parquet files keyed by run_id (equity curves, trades)
 
-Thread safety:
-    Each RunStore instance holds its own connection.  SQLite WAL mode
-    allows concurrent readers alongside a single writer.
+Thread and process safety:
+    Each RunStore instance holds one connection per thread.  SQLite WAL mode
+    allows concurrent readers alongside a single writer.  ``_WRITE_LOCK``
+    only serialises writers inside one process, so every write that depends
+    on a read (schema migration, tags, delete) runs in one
+    ``BEGIN IMMEDIATE`` transaction, which other processes wait on through
+    the busy timeout (G-05).
+
+    Consequences:
+    - The database must support WAL: ``":memory:"`` and filesystems
+      without shared memory (some network mounts) raise on open.
+    - ``delete`` returns False when the run is missing, including when
+      another writer deleted it first.
+    - Do not keep an unfinished cursor on ``store._conn``: its open read
+      snapshot makes the next write fail at once with "database is locked"
+      (SQLite does not retry a stale snapshot).
 """
 from __future__ import annotations
 
@@ -14,11 +27,14 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sqlite3
-import subprocess
 import sys
 import threading
+import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -67,7 +83,35 @@ CREATE TABLE IF NOT EXISTS _meta (
 );
 """
 
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+
 _WRITE_LOCK = threading.RLock()
+_BUSY_TIMEOUT_S = 30.0
+
+
+def _enable_wal(conn: sqlite3.Connection, timeout: float) -> None:
+    """Switch *conn*'s database to WAL, waiting up to *timeout* seconds.
+
+    SQLite does not apply the busy handler to ``PRAGMA journal_mode``: on a
+    new file another connection's write lock makes it fail at once with
+    "database is locked" (G-05), so retry it here.  Raises if the database
+    is still locked at the deadline or WAL cannot be enabled.
+    """
+    deadline = time.monotonic() + timeout
+    delay = 0.005
+    while True:
+        try:
+            mode = conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+            break
+        except sqlite3.OperationalError as e:
+            if "locked" not in str(e) or time.monotonic() >= deadline:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 2, 0.1)
+    if str(mode).lower() != "wal":
+        raise sqlite3.OperationalError(
+            f"RunStore needs WAL journal mode; SQLite kept {mode!r}"
+        )
 
 
 # ================================================================== #
@@ -96,6 +140,15 @@ class RunRecord:
     manifest: dict | None = None
 
 
+def default_db_path() -> Path:
+    """Default RunStore database: ``$BACKTEST_RUNS_DB`` if set, otherwise
+    ``storage/runs.db`` relative to the project root."""
+    env = os.environ.get("BACKTEST_RUNS_DB", "").strip()
+    if env:
+        return Path(env)
+    return Path(os.path.dirname(os.path.dirname(__file__))) / "storage" / "runs.db"
+
+
 # ================================================================== #
 #  RunStore                                                            #
 # ================================================================== #
@@ -107,7 +160,8 @@ class RunStore:
     ----------
     db_path : str or Path
         Path to the SQLite database file.  Created if absent.
-        Default: ``storage/runs.db`` relative to the project root.
+        Default: ``$BACKTEST_RUNS_DB`` if set, otherwise ``storage/runs.db``
+        relative to the project root.
     artifact_dir : str or Path or None
         Directory for Parquet artifacts.  Default: sibling ``artifacts/``
         directory next to *db_path*.
@@ -119,10 +173,7 @@ class RunStore:
         artifact_dir: str | None = None,
     ):
         if db_path is None:
-            db_path = os.path.join(
-                os.path.dirname(os.path.dirname(__file__)),
-                "storage", "runs.db",
-            )
+            db_path = default_db_path()
         self._db_path = Path(db_path)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -143,11 +194,15 @@ class RunStore:
             conn = sqlite3.connect(
                 str(self._db_path),
                 check_same_thread=True,
-                timeout=30.0,
+                timeout=_BUSY_TIMEOUT_S,
             )
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA busy_timeout=30000")
-            conn.execute("PRAGMA foreign_keys=ON")
+            try:
+                _enable_wal(conn, _BUSY_TIMEOUT_S)
+                conn.execute(f"PRAGMA busy_timeout={int(_BUSY_TIMEOUT_S * 1000)}")
+                conn.execute("PRAGMA foreign_keys=ON")
+            except BaseException:
+                conn.close()
+                raise
             self._local.conn = conn
         return conn
 
@@ -156,27 +211,46 @@ class RunStore:
         """Backward-compatible property — routes to thread-local connection."""
         return self._get_conn()
 
+    @contextmanager
+    def _write_txn(self) -> Iterator[sqlite3.Connection]:
+        """One ``BEGIN IMMEDIATE`` transaction: commit on success, else roll back.
+
+        IMMEDIATE takes the database write lock before any read, so a
+        read-then-write inside it cannot interleave with another process's
+        write (G-05).
+        """
+        with _WRITE_LOCK:
+            conn = self._conn
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+                conn.commit()
+            except BaseException:
+                # Also after a failed commit, so the connection never stays
+                # inside a transaction.
+                conn.rollback()
+                raise
+
     # ------------------------------------------------------------------ #
     #  Schema                                                              #
     # ------------------------------------------------------------------ #
 
     def _init_schema(self) -> None:
         """Create tables and apply migrations if needed."""
-        with _WRITE_LOCK:
-            cur = self._conn.cursor()
-            cur.executescript(_CREATE_TABLE + _CREATE_META)
-            cur.execute(_CREATE_INDEX_TYPE)
-            cur.execute(_CREATE_INDEX_STRATEGY)
-            cur.execute(_CREATE_INDEX_CREATED)
+        # One transaction, so the column check and its ALTER cannot race
+        # another process doing the same migration.
+        with self._write_txn() as conn:
+            for stmt in (_CREATE_TABLE, _CREATE_META, _CREATE_INDEX_TYPE,
+                         _CREATE_INDEX_STRATEGY, _CREATE_INDEX_CREATED):
+                conn.execute(stmt)
             self._ensure_column("runs", "status", "TEXT NOT NULL DEFAULT 'completed'")
             self._ensure_column("runs", "manifest_json", "TEXT")
 
             # Track schema version
-            cur.execute(
+            conn.execute(
                 "INSERT OR IGNORE INTO _meta (key, value) VALUES (?, ?)",
                 ("schema_version", str(_SCHEMA_VERSION)),
             )
-            self._conn.commit()
 
     def _ensure_column(self, table: str, column: str, ddl: str) -> None:
         cols = {row[1] for row in self._conn.execute(f"PRAGMA table_info({table})")}
@@ -203,6 +277,10 @@ class RunStore:
         tags: list[str] | None = None,
         save_equity: bool = True,
         save_trades: bool = True,
+        request=None,
+        config=None,
+        overrides_used: bool = False,
+        data_identity_pre: dict | None = None,
     ) -> str:
         """Persist a service response and return the run_id.
 
@@ -222,7 +300,21 @@ class RunStore:
             Whether to persist the equity curve as Parquet.
         save_trades : bool
             Whether to persist the trade log as Parquet.
+        request, config : optional
+            The service request and the effective BacktestConfig. Given
+            both, the run gets a reproducible manifest (A-22): the canonical
+            request and config are stored and ``config_hash`` is the first
+            16 hex of their SHA-256. Without them the legacy stub hash is
+            kept and the run is marked not rebuildable.
+        overrides_used : bool
+            A request-scoped strategy override was used (not rebuildable).
+        data_identity_pre : dict, optional
+            ``storage.manifest.capture_data_identity(request)`` taken before
+            the data was loaded. A plain file is hashed again here; without a
+            pre-run hash, or if the two differ, the run is not rebuildable.
         """
+        from storage import manifest as mf
+
         run_id = uuid.uuid4().hex[:16]
         created_at = datetime.now(UTC).isoformat()
 
@@ -239,23 +331,58 @@ class RunStore:
         metrics = data.get("metrics")
         summary = data.get("summary")
 
+        internals = getattr(response, "internals", None)
+        code_state = mf.capture_code_state(str(_REPO_ROOT))
+
         # Build config snapshot from response fields
-        config = _extract_config(data)
-        config_json = json.dumps(config, default=str) if config else None
-        config_hash = (
-            hashlib.sha256(config_json.encode()).hexdigest()[:16]
-            if config_json else None
-        )
+        config_stub = _extract_config(data)
+        manifest_extra: dict = {"manifest_version": mf.MANIFEST_VERSION}
+        if request is not None and config is not None:
+            run_cfg = mf.build_run_config(run_type, strategy, request, config,
+                                          overrides_used)
+            config_snapshot = {
+                **(config_stub or {}),
+                "manifest_version": run_cfg["manifest_version"],
+                "request": run_cfg["request"],
+                "effective_config": run_cfg["effective_config"],
+            }
+            config_json = json.dumps(config_snapshot, default=str)
+            config_hash = run_cfg["config_sha256"][:16]
+            data_identity = mf.combine_data_identity(
+                data_identity_pre,
+                mf.capture_data_identity(request, data.get("dataset_lineage")),
+            )
+            manifest_extra.update(
+                config_sha256=run_cfg["config_sha256"],
+                config_hash_basis="canonical_v1",
+                data_identity=data_identity,
+                code_state=code_state,
+                reproducibility=mf.reproducibility(
+                    run_type, request, run_cfg, data_identity, overrides_used),
+            )
+        else:
+            # Legacy stub: hash algorithm unchanged (existing rows stay comparable).
+            config_json = json.dumps(config_stub, default=str) if config_stub else None
+            config_hash = (
+                hashlib.sha256(config_json.encode()).hexdigest()[:16]
+                if config_json else None
+            )
+            manifest_extra.update(
+                config_hash_basis="legacy_stub",
+                data_identity=mf.capture_data_identity(data_path or ""),
+                code_state=code_state,
+                reproducibility={"rebuildable": False, "deterministic": None,
+                                 "reasons": ["no request/config supplied"]},
+            )
 
         # Type-specific extra fields
-        extra = _extract_extra(data, run_type) or {}
-        extra["environment"] = _capture_environment()
+        extra = _extract_extra(data, run_type, internals) or {}
+        extra["environment"] = _capture_environment(code_state)
         artifact_paths: dict[str, str] = {}
 
         # Try to save artifacts from internals
         has_equity = False
         has_trades = False
-        internals = getattr(response, "internals", None)
 
         if save_equity:
             eq = _extract_equity(internals, run_type)
@@ -275,18 +402,17 @@ class RunStore:
             run_id=run_id,
             run_type=run_type,
             data=data,
-            config=config or {},
+            config=config_stub or {},
             environment=extra["environment"],
             artifact_paths=artifact_paths,
         )
+        manifest.update(manifest_extra)
         extra["experiment_manifest"] = manifest
 
         # Insert row. SQLite still has one writer at a time even in WAL mode;
-        # keep same-process writers serialized so concurrent services do not
-        # fail transiently under test or API burst load.
-        with _WRITE_LOCK:
-            try:
-                self._conn.execute(
+        # _write_txn serialises same-process writers and waits on others.
+        with self._write_txn() as conn:
+            conn.execute(
                     """INSERT INTO runs (
                         run_id, run_type, created_at, strategy, data_path,
                         config_json, config_hash, params_json, metrics_json,
@@ -312,10 +438,6 @@ class RunStore:
                         _json_dumps(manifest),
                     ),
                 )
-                self._conn.commit()
-            except Exception:
-                self._conn.rollback()
-                raise
 
         logger.info("Saved run %s (type=%s, strategy=%s)", run_id, run_type, strategy)
         return run_id
@@ -438,36 +560,52 @@ class RunStore:
         return path
 
     def _find_artifact(self, run_id: str, name: str) -> Path | None:
-        """Find artifact file regardless of format extension."""
+        """Find artifact file regardless of format extension.
+
+        None for a run_id that is not save()'s format (see _is_run_id).
+        """
+        if not _is_run_id(run_id):
+            return None
         for ext in (".parquet", ".csv"):
-            p = self._artifact_dir / f"{run_id}_{name}{ext}"
-            if p.exists():
-                return p
+            p = _contained_path(self._artifact_dir, f"{run_id}_{name}{ext}")
+            if p is not None and os.path.exists(p):
+                return Path(p)
         return None
 
     def _artifact_path(self, run_id: str, name: str) -> Path:
         ext = ".parquet" if _HAS_PARQUET else ".csv"
-        return self._artifact_dir / f"{run_id}_{name}{ext}"
+        filename = f"{run_id}_{name}{ext}"
+        if not _is_run_id(run_id) or _contained_path(self._artifact_dir, filename) is None:
+            raise ValueError(f"invalid run_id {run_id!r}")
+        # Same path as before validation: its string is stored in the manifest.
+        return self._artifact_dir / filename
 
     # ------------------------------------------------------------------ #
     #  Delete                                                              #
     # ------------------------------------------------------------------ #
 
     def delete(self, run_id: str) -> bool:
-        """Delete a run and its artifacts. Returns True if found."""
-        record = self.get(run_id)
-        if record is None:
+        """Delete a run and its artifacts.
+
+        Returns True only if this call removed the row; a run deleted
+        concurrently by another writer returns False. A run_id that is not
+        save()'s format returns False and touches neither the database nor
+        any file, even if a (tampered) row with that id exists.
+        """
+        if not _is_run_id(run_id):
             return False
+        with self._write_txn() as conn:
+            cur = conn.execute("DELETE FROM runs WHERE run_id = ?", (run_id,))
+            if cur.rowcount == 0:
+                return False
 
         # Remove artifacts (check all possible extensions)
         for name in ("equity", "trades"):
             for ext in (".parquet", ".csv"):
-                path = self._artifact_dir / f"{run_id}_{name}{ext}"
-                if path.exists():
-                    path.unlink()
-
-        self._conn.execute("DELETE FROM runs WHERE run_id = ?", (run_id,))
-        self._conn.commit()
+                # The run's own directory entry, not a symlink's target.
+                path = _entry_path(self._artifact_dir, f"{run_id}_{name}{ext}")
+                if path is not None:
+                    Path(path).unlink(missing_ok=True)
         return True
 
     # ------------------------------------------------------------------ #
@@ -476,16 +614,19 @@ class RunStore:
 
     def add_tags(self, run_id: str, tags: list[str]) -> None:
         """Add tags to an existing run."""
-        record = self.get(run_id)
-        if record is None:
-            raise ValueError(f"Run {run_id} not found")
-        existing = set(record.tags)
-        existing.update(tags)
-        self._conn.execute(
-            "UPDATE runs SET tags = ? WHERE run_id = ?",
-            (",".join(sorted(existing)), run_id),
-        )
-        self._conn.commit()
+        # Read and write in one transaction so a concurrent add is kept.
+        with self._write_txn() as conn:
+            row = conn.execute(
+                "SELECT tags FROM runs WHERE run_id = ?", (run_id,),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"Run {run_id} not found")
+            existing = {t for t in (row[0] or "").split(",") if t}
+            existing.update(tags)
+            conn.execute(
+                "UPDATE runs SET tags = ? WHERE run_id = ?",
+                (",".join(sorted(existing)), run_id),
+            )
 
     # ------------------------------------------------------------------ #
     #  Internals                                                           #
@@ -543,6 +684,53 @@ except ImportError:
         _HAS_PARQUET = False
 
 
+# RunStore.save() creates run_id = uuid4().hex[:16].
+_RUN_ID_RE = re.compile(r"[0-9a-f]{16}")
+
+
+def _is_run_id(run_id) -> bool:
+    """True only for save()'s run_id format: 16 lowercase hex characters."""
+    return isinstance(run_id, str) and _RUN_ID_RE.fullmatch(run_id) is not None
+
+
+def _contained_path(base_dir, filename: str) -> str | None:
+    """Join *filename* to *base_dir* and verify containment; None if outside.
+
+    Normalise + startswith is the pattern CodeQL recognises as a
+    path-injection sanitiser (normpath in ui/presets.py). realpath is used
+    so the result is the file the kernel opens: the same file save() wrote
+    through ``artifact_dir / filename`` even when artifact_dir has a ``..``
+    after a symlink, and a symlink inside base_dir that leads outside is
+    refused. The prefix ends with a separator, so a sibling such as
+    ``artifacts_evil`` is outside ``artifacts``; ``os.path.join(base, "")``
+    adds exactly one, also for a filesystem root. The base directory itself
+    is not a file inside it.
+    """
+    base = os.path.realpath(str(base_dir))
+    path = os.path.realpath(os.path.join(base, filename))
+    if path == base or not path.startswith(os.path.join(base, "")):
+        return None
+    return path
+
+
+def _entry_path(base_dir, filename: str) -> str | None:
+    """The directory entry *filename* directly inside realpath(base_dir), or
+    None; the entry itself is not resolved.
+
+    For delete(): unlink removes a symlink, never its target, so an artifact
+    that is a link (to another run's file, or outside base_dir) loses only
+    the link. The entry must be a direct child of the resolved base, so no
+    path component between base and the entry can be a symlink; normalise +
+    startswith as in _contained_path.
+    """
+    base = os.path.realpath(str(base_dir))
+    path = os.path.normpath(os.path.join(base, filename))
+    if (path == base or not path.startswith(os.path.join(base, ""))
+            or os.path.dirname(path) != base):
+        return None
+    return path
+
+
 def _write_artifact(df: pd.DataFrame, path: Path) -> None:
     """Write a DataFrame to the best available format."""
     if path.suffix == ".parquet" and _HAS_PARQUET:
@@ -570,6 +758,7 @@ def _detect_run_type(response) -> str:
         "OptimizationResponse": "optimization",
         "BayesianOptimizationResponse": "bayesian",
         "ResearchResponse": "research",
+        "WalkForwardResponse": "walkforward",
     }
     return mapping.get(cls_name, "unknown")
 
@@ -596,7 +785,7 @@ def _extract_config(data: dict) -> dict | None:
     return config or None
 
 
-def _extract_extra(data: dict, run_type: str) -> dict | None:
+def _extract_extra(data: dict, run_type: str, internals=None) -> dict | None:
     """Extract type-specific fields into extra_json."""
     extra: dict = {}
 
@@ -636,6 +825,29 @@ def _extract_extra(data: dict, run_type: str) -> dict | None:
                 for s in selected
             ]
 
+    elif run_type == "walkforward":
+        for k in ("n_folds", "train_bars", "test_bars", "embargo_bars", "target",
+                  "minimize", "is_oos_ratio", "param_stability_cv"):
+            if k in data:
+                extra[k] = data[k]
+        wf_result = getattr(internals, "wf_result", None)
+        if wf_result is not None:
+            # Decision D: per-fold trial count only, not the per-trial Sharpes.
+            extra["folds"] = [
+                {
+                    "fold": int(w.fold),
+                    "train_start": _iso(w.train_start),
+                    "train_end": _iso(w.train_end),
+                    "test_start": _iso(w.test_start),
+                    "test_end": _iso(w.test_end),
+                    "best_params": _plain(w.best_params),
+                    "best_train_metric": _plain(w.best_train_metric),
+                    "test_metrics": _plain(w.test_metrics),
+                    "train_trial_count": len(w.train_trial_sharpes_pp),
+                }
+                for w in wf_result.windows
+            ]
+
     for k in (
         "dataset_lineage", "validation_report", "trial_accounting",
         "lineage_status", "approval_eligible", "experiment_id",
@@ -644,6 +856,21 @@ def _extract_extra(data: dict, run_type: str) -> dict | None:
             extra[k] = data[k]
 
     return extra or None
+
+
+def _iso(x) -> str:
+    return x.isoformat() if hasattr(x, "isoformat") else str(x)
+
+
+def _plain(x):
+    """numpy scalars -> Python scalars, recursively (floats kept as-is)."""
+    if isinstance(x, dict):
+        return {str(k): _plain(v) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [_plain(v) for v in x]
+    if hasattr(x, "item") and type(x).__module__ == "numpy":
+        return x.item()
+    return x
 
 
 def _build_manifest(
@@ -690,6 +917,10 @@ def _extract_equity(internals, run_type: str) -> pd.Series | None:
         best = getattr(opt_result, "best_result", None)
         if best is not None:
             return getattr(best, "equity_curve", None)
+    # Walk-forward has internals.wf_result (stitched out-of-sample equity)
+    wf_result = getattr(internals, "wf_result", None)
+    if wf_result is not None:
+        return getattr(wf_result, "equity_curve", None)
     return None
 
 
@@ -705,22 +936,25 @@ def _extract_trades(internals, run_type: str) -> pd.DataFrame | None:
         best = getattr(opt_result, "best_result", None)
         if best is not None:
             return getattr(best, "trades", None)
+    wf_result = getattr(internals, "wf_result", None)
+    if wf_result is not None:
+        return getattr(wf_result, "trades", None)
     return None
 
 
-def _capture_environment() -> dict:
-    """Capture reproducibility metadata: git SHA, Python version, key package versions."""
+def _capture_environment(code_state: dict | None = None) -> dict:
+    """Capture reproducibility metadata: git SHA, Python version, key package versions.
+
+    ``git_sha`` is set only when HEAD was actually read by
+    ``storage.manifest.capture_code_state``; the full code state goes in the
+    manifest, not here.
+    """
     env: dict = {"python": sys.version.split()[0]}
-    # Git SHA
-    try:
-        sha = subprocess.check_output(
-            ["git", "rev-parse", "HEAD"],
-            stderr=subprocess.DEVNULL,
-            timeout=5,
-        ).decode().strip()
-        env["git_sha"] = sha
-    except Exception:
-        logger.debug("Could not capture git SHA", exc_info=True)
+    if code_state is None:
+        from storage.manifest import capture_code_state
+        code_state = capture_code_state(str(_REPO_ROOT))
+    if code_state.get("head"):
+        env["git_sha"] = code_state["head"]
     # Key package versions
     for pkg in ("numpy", "pandas", "polars"):
         try:

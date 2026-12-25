@@ -292,13 +292,14 @@ class TestRegimeStability:
         assert score == 1.0
 
     def test_zero_mean_sharpe(self):
-        """When mean Sharpe is ~0, score should be 0.5."""
+        """When mean Sharpe is ~0 the CV sigma/|mu| is undefined, so the score
+        is NaN (not tested), C-07 (user decision 2026-12-20). Was 0.5."""
         metrics = {
             "trend": RegimeMetrics("trend", 100, 0.5, 0.0, 0.0, 0.0, 0.1),
             "mean_reversion": RegimeMetrics("mean_reversion", 100, 0.5, 0.0, 0.0, 0.0, 0.1),
         }
         score = regime_stability_score(metrics)
-        assert score == pytest.approx(0.5)
+        assert np.isnan(score)
 
     def test_score_between_zero_and_one(self):
         metrics = {
@@ -317,11 +318,13 @@ class TestRegimeStability:
 class TestRobustnessScore:
 
     def test_all_defaults_gives_neutral_score(self):
-        """All NaN inputs → component scores 50 except cost (100 for None breakeven)."""
+        """Nothing tested -> every component None and total None (A-20 / C-07,
+        user decision 2026-12-20: untested components are excluded, not scored
+        50, and an untested cost sensitivity is not a pass). Was 57.5 / "C"
+        (0.25*50 + 0.20*50 + 0.25*50 + 0.15*100 + 0.15*50)."""
         rb = robustness_score()
-        # 0.25*50 + 0.20*50 + 0.25*50 + 0.15*100 + 0.15*50 = 57.5
-        assert rb.total_score == pytest.approx(57.5)
-        assert rb.grade == "C"
+        assert rb.total_score is None and rb.grade is None
+        assert rb.cost_sensitivity_score is None
 
     def test_perfect_scores(self):
         """Best possible inputs → score near 100."""
@@ -398,9 +401,13 @@ class TestRobustnessScore:
         assert rb.oos_degradation_score == pytest.approx(80.0)
 
     def test_cost_sensitivity_never_crosses(self):
-        """breakeven_bps=None → cost score = 100."""
-        rb = robustness_score(breakeven_bps=None)
+        """A-20: breakeven_bps=None means NOT TESTED (ValidationEvidence's
+        definition) -> excluded; inf means tested and never crosses -> 100.
+        Was: None -> 100."""
+        assert robustness_score(breakeven_bps=None).cost_sensitivity_score is None
+        rb = robustness_score(breakeven_bps=float("inf"))
         assert rb.cost_sensitivity_score == pytest.approx(100.0)
+        assert rb.total_score == pytest.approx(100.0)   # the only tested component
 
     def test_cost_sensitivity_high_margin(self):
         """Breakeven at 5x commission → score = 100."""
@@ -431,8 +438,9 @@ class TestRobustnessScore:
         assert rb.total_score == pytest.approx(80.0)
 
     def test_summary_format(self):
-        rb = robustness_score()
+        rb = robustness_score(deflated_sharpe=0.5)   # one tested component, rest "not tested"
         text = rb.summary()
+        assert "not tested" in text
         assert "Robustness Score" in text
         assert "Deflated Sharpe" in text
         assert "Permutation Test" in text
@@ -577,15 +585,16 @@ class TestEdgeCases:
         assert result["high_vol"].bar_fraction == pytest.approx(1.0)
 
     def test_robustness_score_nan_inputs_are_neutral(self):
-        """NaN inputs should produce neutral 50 scores."""
+        """NaN inputs are untested components: excluded (None), C-07 user
+        decision 2026-12-20. Was: neutral 50 each."""
         rb = robustness_score(
             deflated_sharpe=float("nan"),
             permutation_pvalue=float("nan"),
             oos_ratio=float("nan"),
         )
-        assert rb.deflated_sharpe_score == pytest.approx(50.0)
-        assert rb.permutation_score == pytest.approx(50.0)
-        assert rb.oos_degradation_score == pytest.approx(50.0)
+        assert rb.deflated_sharpe_score is None
+        assert rb.permutation_score is None
+        assert rb.oos_degradation_score is None
 
     def test_robustness_score_clamping(self):
         """Extreme values should be clamped to [0, 100]."""
@@ -662,3 +671,165 @@ class TestVisualizerRegime:
         viz = BacktestVisualizer(result)
         fig = viz.plot_static(title="No Regimes")
         assert fig is not None
+
+
+def test_regime_breakdown_uses_configured_periods():
+    """B-06: regime Sharpe must use cfg.periods_per_year like the headline
+    metrics. G-02 (user decision 2026-12-20): each regime annualizes with the
+    full P (standard Sharpe), so for the same equity and regimes
+    Sharpe(P=400) / Sharpe(P=100) = sqrt(400 / 100) = 2 exactly. (Was
+    sqrt(round(f * 400) / round(f * 100)) under bar-fraction annualization.)"""
+    from config import BacktestConfig
+    from engine.backtest import Backtester
+    from engine.costs import ZeroCost
+    from engine.regime import per_regime_metrics
+
+    rng = np.random.default_rng(4)
+    idx = pd.date_range("2025-01-01", periods=300, freq="D", tz="UTC")
+    c = 100 * np.cumprod(1 + rng.normal(0.0005, 0.02, 300))
+    px = pd.DataFrame({"open": c, "high": c * 1.01, "low": c * 0.99, "close": c,
+                       "volume": 1e3}, index=idx)
+    sig = pd.DataFrame({"signal": 1.0}, index=idx)
+    res = {p: Backtester(BacktestConfig(cost_model=ZeroCost(), periods_per_year=p)).run(px, sig)
+           for p in (100, 400)}
+    assert res[100].periods_per_year == 100
+    rb = {p: per_regime_metrics(r.equity_curve, r.regimes, periods=r.periods_per_year)
+          for p, r in res.items()}
+    for name, m100 in rb[100].items():
+        assert rb[400][name].sharpe == pytest.approx(2.0 * m100.sharpe, rel=1e-12)
+    assert "Regime Breakdown" in res[100].summary()
+
+
+# ── R-2: causal regime baseline (no full-sample median fill or guard) ──
+
+class TestRegimeCausality:
+
+    def test_prefix_invariance(self):
+        """Labels on bars 0..119 must not change when 400 high-vol bars are
+        appended (old: the full-sample median fill relabelled 10 of them)."""
+        rng = np.random.default_rng(3)
+        p = 100 * np.cumprod(1 + rng.normal(0, 0.01, 120))
+        q = np.r_[p, p[-1] * np.cumprod(1 + rng.normal(0, 0.06, 400))]
+        a = classify_regimes(_make_ohlcv(p))
+        b = classify_regimes(_make_ohlcv(q))
+        assert list(a.values) == list(b.values[:120])
+
+    def test_no_vol_regime_before_baseline(self):
+        """vol_lookback 20, min_periods 10: the first real rolling vol is at
+        bar 9, the 20th at bar 28, so bars 0..27 have no causal baseline and
+        cannot be high_vol or low_vol; bar 28 onwards can. (Counting the
+        warm-up zero fill as observations would start the baseline at bar 19
+        and bias it low.)"""
+        rng = np.random.default_rng(8)
+        p = 100 * np.cumprod(1 + np.r_[rng.normal(0, 0.001, 10), rng.normal(0, 0.08, 60)])
+        labels = classify_regimes(_make_ohlcv(p), vol_lookback=20)
+        assert not labels.iloc[:28].isin(["high_vol", "low_vol"]).any()
+
+    def test_baseline_ignores_warmup_fill(self):
+        """Oracle: baseline at bar t = expanding median of the real rolling
+        vols (from bar 9), needing 20 of them; high_vol exactly where
+        vol > 1.5 * baseline and baseline > 0."""
+        from engine.regime import classify_regimes as cr
+        rng = np.random.default_rng(28)  # zero-fill baseline mislabels 13 bars here
+        r = rng.normal(0, 0.01, 40)
+        p = 100 * np.cumprod(1 + r)
+        prices = _make_ohlcv(p)
+        raw = prices["close"].pct_change().fillna(0.0).rolling(20, min_periods=10).std()
+        base = raw.expanding(min_periods=20).median()
+        labels = cr(prices)
+        hv = (raw.fillna(0.0) > 1.5 * base) & (base > 0)
+        assert ((labels == "high_vol") == hv.values).all()
+
+    def test_flat_history_does_not_relabel_later_trend(self):
+        """Old: a full-sample median of 0 returned all mean_reversion, even for
+        a clean trend at the end. Causal: the trend bars (efficiency 1 over
+        the 40-bar lookback, vol baseline 0 so not vol-classified) are trend."""
+        p = np.r_[np.full(100, 100.0), 100 * 1.01 ** np.arange(1, 61)]
+        labels = classify_regimes(_make_ohlcv(p))
+        assert (labels.iloc[:100] == "mean_reversion").all()
+        assert (labels.iloc[141:] == "trend").all()
+
+
+# ── Batch B8: A-20 / C-07 / G-02 ─────────────────────────────────────
+
+def test_robustness_total_renormalises_over_tested_components():
+    """C-07: only DSR 0.8 (weight 0.25) and OOS ratio 0.6 (0.25) tested:
+    total = (0.25*80 + 0.25*60) / 0.5 = 70 (old: 0.25*80 + 0.25*60 +
+    0.20*50 + 0.15*100 + 0.15*50 = 67.5)."""
+    rb = robustness_score(deflated_sharpe=0.8, oos_ratio=0.6)
+    assert rb.total_score == pytest.approx(70.0)
+    assert rb.permutation_score is None and rb.regime_stability_score is None
+
+
+def test_cost_margin_needs_the_effective_cost():
+    """Breakeven 25 bps vs an effective cost of 10 bps: ratio 2.5 -> 20 +
+    80 * 1.5 / 4 = 50. Without a known cost the component is not tested
+    (old: commission defaulted to 7 bps -> ratio 3.57 -> 71.4)."""
+    assert robustness_score(breakeven_bps=25.0, commission_bps=10.0).cost_sensitivity_score \
+        == pytest.approx(50.0)
+    assert robustness_score(breakeven_bps=25.0).cost_sensitivity_score is None
+
+
+def test_regime_sharpe_cv_undefined_near_zero_mean():
+    """C-07: CV = std / |mean| of per-regime Sharpes; sharpes 1 and 2 ->
+    std 0.5 / mean 1.5 = 1/3. Sharpes 0.05 and -0.03 (mean 0.01 < 0.1) ->
+    undefined (old: 0.04 / 0.01 = 4, an 'unstable' reject)."""
+    from engine.regime import regime_sharpe_cv
+
+    def rm(*s):
+        return {f"r{i}": RegimeMetrics(f"r{i}", 50, 0.5, 0.0, v, 0.0, 0.1)
+                for i, v in enumerate(s)}
+
+    assert regime_sharpe_cv(rm(1.0, 2.0)) == pytest.approx(1 / 3)
+    assert regime_sharpe_cv(rm(0.05, -0.03)) is None
+    assert regime_sharpe_cv(rm(1.0)) is None
+
+
+def test_regime_sharpe_is_the_standard_sharpe():
+    """G-02: a regime's Sharpe = mean / std(ddof=1) of its own per-bar
+    returns x sqrt(P), full P (not P x bar fraction)."""
+    from engine import metrics as m
+    from engine.regime import per_regime_metrics
+    rng = np.random.default_rng(1)
+    idx = pd.date_range("2024-01-01", periods=120, freq="D")
+    eq = pd.Series(100 * np.cumprod(1 + rng.normal(0.001, 0.01, 120)), index=idx)
+    reg = pd.Series(np.where(np.arange(120) % 4 == 0, "high_vol", "trend"), index=idx)
+    out = per_regime_metrics(eq, reg, periods=252)
+    rets = eq.pct_change().fillna(0.0)
+    for name, rmx in out.items():
+        r = rets[reg == name]
+        assert rmx.sharpe == pytest.approx(m.sharpe(r, 0.0, periods=252), rel=1e-12)
+        assert rmx.sharpe == pytest.approx(r.mean() / r.std(ddof=1) * np.sqrt(252), rel=1e-9)
+
+
+def test_non_finite_breakeven_is_untested():
+    """NaN / -inf breakeven is not a test result (only +inf or a finite
+    value is): excluded from robustness and from the approval cost check
+    (old: robustness cost score 0; approval '+ Wide cost margin (nan)')."""
+    from engine.approval import StrategyValidator, ValidationEvidence
+    for be in (float("nan"), float("-inf")):
+        assert robustness_score(breakeven_bps=be, commission_bps=10.0).cost_sensitivity_score \
+            is None
+        d = StrategyValidator().validate(ValidationEvidence(breakeven_bps=be, commission_bps=10.0))
+        assert not any("cost" in r.lower() for r in d.reasons)
+
+
+def test_cost_sensitivity_evidence_adapter():
+    """None from the sweep is ambiguous; the evidence value is the crossing,
+    0 if already <= 0 at the lowest cost, else the highest swept cost (a
+    lower bound, never inf)."""
+    from engine.validation import CostSensitivityResult
+    sw = pd.DataFrame({"cost_bps": [0.0, 10.0, 20.0], "sharpe": [1.0, 0.5, 0.2]})
+    assert CostSensitivityResult(sw, "sharpe", None).evidence_breakeven_bps == 20.0
+    neg = sw.assign(sharpe=[-0.1, -0.2, -0.3])
+    assert CostSensitivityResult(neg, "sharpe", None).evidence_breakeven_bps == 0.0
+    assert CostSensitivityResult(sw, "sharpe", 12.5).evidence_breakeven_bps == 12.5
+
+
+def test_stability_and_cv_share_the_undefined_rule():
+    """Sharpes 1.0 / -0.9 with weights .9 / .1: unweighted mean 0.05 < 0.1
+    -> CV undefined, and the stability score is undefined too (was 0.587)."""
+    from engine.regime import regime_sharpe_cv
+    rm = {"a": RegimeMetrics("a", 90, 0.9, 0.0, 1.0, 0.0, 0.1),
+          "b": RegimeMetrics("b", 10, 0.1, 0.0, -0.9, 0.0, 0.1)}
+    assert regime_sharpe_cv(rm) is None and np.isnan(regime_stability_score(rm))

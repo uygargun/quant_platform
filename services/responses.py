@@ -314,10 +314,12 @@ class SelectedStrategyDetail:
     indicator_names: list[str]
     best_params: dict[str, Any]
     sharpe: float
-    deflated_sharpe: float
-    robustness: float
+    deflated_sharpe: float | None          # None = uncomputable (N-01)
+    robustness: float | None               # None = no component tested (A-20)
     decision: str
     is_holdout: bool
+    pipeline_deflated_sharpe: float | None = None   # C-02
+    holdout_sharpe: float | None = None             # locked holdout (C-02)
 
     def __getitem__(self, key: str) -> Any:
         try:

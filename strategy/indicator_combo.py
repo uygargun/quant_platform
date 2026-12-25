@@ -24,6 +24,9 @@ Usage:
 """
 from __future__ import annotations
 
+import copyreg
+
+import numpy as np
 import pandas as pd
 
 from indicators.base import Indicator
@@ -44,6 +47,7 @@ class IndicatorComboStrategy(BaseStrategy):
         super().__init__(params)
         if indicators is not None:
             self._indicators = list(indicators)
+            self.data_requirements = _union_requirements(self._indicators)
         if self._indicators is None:
             raise ValueError("No indicators provided — pass via constructor or bind()")
 
@@ -57,11 +61,14 @@ class IndicatorComboStrategy(BaseStrategy):
         The returned class can be passed directly to GridOptimizer as
         ``strategy_cls`` — it only needs ``params`` at instantiation.
         """
-        return type(
-            "BoundComboStrategy",
-            (cls,),
-            {"_indicators": list(indicators)},
-        )
+        # A-18: the class is created by a metaclass registered with copyreg,
+        # so it pickles as "bind these indicators" and rebuilds in a worker.
+        return _make_bound(cls, indicators)
+
+    @classmethod
+    def data_requirement_sources(cls):
+        return {f"indicator {ind.name}": ind.data_requirements
+                for ind in (cls._indicators or [])}
 
     # ------------------------------------------------------------------
     # param_space helper (for GridOptimizer grids)
@@ -115,8 +122,46 @@ class IndicatorComboStrategy(BaseStrategy):
 
         mode = str(params.get("signal_mode", "continuous"))
         if mode == "binary":
-            signal = (combined > 0).astype(float) * 2 - 1
+            # A-08: sign, with 0 (warm-up, cancelling votes, NaN) flat, not
+            # short. 1e-12 is an absolute tolerance for float cancellation on
+            # a weighted signal in [-1, 1]; it assumes O(1) indicator outputs.
+            signal = np.sign(combined.where(combined.abs() > 1e-12, 0.0)).fillna(0.0)
         else:
             signal = combined.clip(-1.0, 1.0)
 
         return pd.DataFrame({"signal": signal}, index=df.index)
+
+
+def _union_requirements(indicators):
+    """Union of the indicators' data_requirements (A-new-1)."""
+    return frozenset().union(*(ind.data_requirements for ind in indicators))
+
+
+class _BoundComboMeta(type(BaseStrategy)):
+    """Metaclass of bound combo classes (picklable, see below)."""
+
+
+def _make_bound(base, indicators):
+    """The class bind() returns: ``base`` with these indicators baked in."""
+    return _BoundComboMeta(
+        "BoundComboStrategy",
+        (base,),
+        {"_indicators": list(indicators),
+         "data_requirements": _union_requirements(indicators),
+         "_from_bind": True},
+    )
+
+
+def _reduce_bound(cls):
+    """Pickle a class made by bind() as "rebuild from (base, indicators)"
+    (A-18). The rebuild does not call base.bind again (an overridden bind
+    would be applied twice), and class attributes set after bind() are not
+    carried. Any other class with this metaclass (e.g. a subclass of a bound
+    class) pickles by reference, as a normal class, so its own overrides
+    are never replaced."""
+    if not cls.__dict__.get("_from_bind", False):
+        return cls.__qualname__
+    return _make_bound, (cls.__bases__[0], list(cls._indicators))
+
+
+copyreg.pickle(_BoundComboMeta, _reduce_bound)

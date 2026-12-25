@@ -19,13 +19,18 @@ Network robustness:
     - Async downloads via httpx with configurable concurrency
     - Exponential backoff retry on transient failures
     - Local bi5 file cache for resumable downloads
-    - Persistent HTTP/2 connection pooling
+    - Persistent HTTP/1.1 keep-alive connection pooling
+    - TLS certificate verification on by default (certifi CA bundle)
 """
 
 import asyncio
+import contextlib
 import lzma
+import os
+import ssl
 import struct
 import time
+import uuid
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -33,7 +38,7 @@ import certifi
 import httpx
 import polars as pl
 
-from config.platform import DukascopyConfig
+from config.platform import DukascopyConfig, platform_settings
 from data.ingestion.base import DataSource
 from data.ingestion.symbols import DUKASCOPY_POINT_VALUES, DUKASCOPY_SYMBOLS
 from utils.logger import get_logger
@@ -46,6 +51,38 @@ TICK_SIZE = TICK_STRUCT.size
 
 # Transient HTTP status codes worth retrying
 _RETRYABLE_STATUS = {408, 429, 500, 502, 503, 504}
+
+
+class DukascopyTLSError(RuntimeError):
+    """The datafeed's TLS certificate failed verification.
+
+    Not an OSError on purpose: fetch_ohlcv turns OSError into an empty
+    result, and a verification failure must never look like "no data".
+    """
+
+
+def _is_cert_verification_error(exc: BaseException) -> bool:
+    """True if a certificate-verification failure is anywhere in the chain."""
+    seen: set[int] = set()
+    e: BaseException | None = exc
+    while e is not None and id(e) not in seen:
+        seen.add(id(e))
+        if isinstance(e, ssl.SSLCertVerificationError):
+            return True
+        if isinstance(e, ssl.SSLError) and "CERTIFICATE_VERIFY_FAILED" in str(e):
+            return True
+        e = e.__cause__ or e.__context__
+    return False
+
+
+def _tls_error(url: str, exc: BaseException) -> DukascopyTLSError:
+    return DukascopyTLSError(
+        f"TLS certificate verification failed for {url}: {exc}. Nothing was "
+        "downloaded or cached for this hour. If you have checked the "
+        "certificate and accept the risk, re-run with --no-ssl-verify or "
+        "QD_DUKASCOPY__SSL_VERIFY=false (INSECURE: data could be altered in "
+        "transit without detection)."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -98,6 +135,12 @@ def decompress_bi5(content: bytes) -> bytes | None:
         return None
 
 
+def _is_valid_bi5(content: bytes) -> bool:
+    """A usable payload: decompresses, and is a whole number of tick records."""
+    decompressed = decompress_bi5(content)
+    return decompressed is not None and len(decompressed) % TICK_SIZE == 0
+
+
 # ---------------------------------------------------------------------------
 # Bi5 file cache — avoids re-downloading unchanged hours
 # ---------------------------------------------------------------------------
@@ -134,10 +177,23 @@ class Bi5Cache:
         return p.read_bytes()
 
     def put(self, symbol: str, hour_dt: datetime, content: bytes) -> None:
-        """Store bi5 content (may be empty for known-empty hours)."""
+        """Store bi5 content (may be empty for known-empty hours).
+
+        Atomic: written to a temporary file in the same directory, then moved
+        over the final path with os.replace. On any error the temporary file is
+        removed and the final path is left as it was.
+        """
         p = self._path(symbol, hour_dt)
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(content)
+        tmp = p.with_name(f"{p.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+        try:
+            with open(tmp, "xb") as f:   # plain open: same permissions as write_bytes
+                f.write(content)
+            os.replace(tmp, p)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
 
 
 # ---------------------------------------------------------------------------
@@ -163,6 +219,7 @@ class _DownloadStats:
         self.downloaded = 0
         self.empty = 0
         self.failed = 0
+        self.failed_hours: list[datetime] = []
         self.retried = 0
         self.bytes_downloaded = 0
         self.start_time = time.monotonic()
@@ -190,15 +247,23 @@ async def _download_hour(
 
     Returns (hour_dt, raw_bi5_bytes | None).
     """
-    # Check cache first
-    cached = cache.get(symbol, hour_dt)
-    if cached is not None:
-        stats.cached_hits += 1
-        stats.completed += 1
-        return (hour_dt, cached if len(cached) > 0 else None)
-
+    # Check cache first. A 0-byte marker is an empty hour; a non-empty entry
+    # must pass the same check as a download, otherwise it is a cache miss.
     url = _build_url(symbol, hour_dt)
+    cached = cache.get(symbol, hour_dt)
+    corrupt_cached = False
+    if cached is not None:
+        if len(cached) == 0 or _is_valid_bi5(cached):
+            stats.cached_hits += 1
+            stats.completed += 1
+            return (hour_dt, cached if len(cached) > 0 else None)
+        # Re-download; the entry is replaced only by a payload that passes
+        # _is_valid_bi5 (never by an empty marker), otherwise left as it is.
+        corrupt_cached = True
+        log.warning("dukascopy.cache_corrupt", url=url, size=len(cached))
+
     content: bytes | None = None
+    last_status: int | None = None
 
     async with sem:
         for attempt in range(1, config.max_retries + 1):
@@ -207,12 +272,14 @@ async def _download_hour(
 
                 if resp.status_code == 404:
                     # No data for this hour — cache the empty result
-                    cache.put(symbol, hour_dt, b"")
+                    if not corrupt_cached:
+                        cache.put(symbol, hour_dt, b"")
                     stats.empty += 1
                     stats.completed += 1
                     return (hour_dt, None)
 
                 if resp.status_code in _RETRYABLE_STATUS:
+                    last_status = resp.status_code
                     stats.retried += 1
                     delay = config.retry_base_delay * (2 ** (attempt - 1))
                     log.debug(
@@ -232,6 +299,7 @@ async def _download_hour(
                         status=resp.status_code,
                     )
                     stats.failed += 1
+                    stats.failed_hours.append(hour_dt)
                     stats.completed += 1
                     return (hour_dt, None)
 
@@ -243,6 +311,8 @@ async def _download_hour(
                 httpx.ConnectError,
                 httpx.RemoteProtocolError,
             ) as e:
+                if _is_cert_verification_error(e):
+                    raise _tls_error(url, e) from e   # never retried or cached
                 stats.retried += 1
                 delay = config.retry_base_delay * (2 ** (attempt - 1))
                 err_msg = str(e) or type(e).__name__
@@ -261,12 +331,15 @@ async def _download_hour(
                         attempts=attempt,
                     )
                     stats.failed += 1
+                    stats.failed_hours.append(hour_dt)
                     stats.completed += 1
                     return (hour_dt, None)
                 await asyncio.sleep(delay)
 
             except Exception as e:
                 # Catch-all for unexpected errors (DNS, OS-level, etc.)
+                if _is_cert_verification_error(e):
+                    raise _tls_error(url, e) from e
                 err_msg = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
                 log.warning(
                     "dukascopy.unexpected_error",
@@ -274,20 +347,37 @@ async def _download_hour(
                     error=err_msg,
                 )
                 stats.failed += 1
+                stats.failed_hours.append(hour_dt)
                 stats.completed += 1
                 return (hour_dt, None)
 
-    if content is None or len(content) == 0:
-        cache.put(symbol, hour_dt, b"")
+    if content is None:
+        # Every attempt got a retryable status (or no attempt ran): a failed
+        # download, never an empty hour. Not cached, so a later run retries it.
+        log.warning(
+            "dukascopy.download_failed",
+            url=url,
+            status=last_status,
+            attempts=config.max_retries,
+        )
+        stats.failed += 1
+        stats.failed_hours.append(hour_dt)
+        stats.completed += 1
+        return (hour_dt, None)
+
+    if len(content) == 0:
+        # 200 with an empty body: genuinely no data, cache the empty marker.
+        if not corrupt_cached:
+            cache.put(symbol, hour_dt, b"")
         stats.empty += 1
         stats.completed += 1
         return (hour_dt, None)
 
     # Validate: must be valid LZMA
-    decompressed = decompress_bi5(content)
-    if decompressed is None or len(decompressed) % TICK_SIZE != 0:
+    if not _is_valid_bi5(content):
         log.warning("dukascopy.corrupted", url=url, size=len(content))
         stats.failed += 1
+        stats.failed_hours.append(hour_dt)
         stats.completed += 1
         return (hour_dt, None)
 
@@ -313,17 +403,20 @@ async def _download_range(
     stats = _DownloadStats(total=len(hours))
     sem = asyncio.Semaphore(config.concurrency)
 
-    # SSL: Dukascopy datafeed uses a self-signed certificate, so
-    # ssl_verify defaults to False for this provider. When ssl_verify
-    # is True, we use certifi's CA bundle (helps on macOS where the
-    # system cert store isn't always available to Python).
-    ssl_context: bool | object
+    # TLS: verify the datafeed certificate (and hostname) against certifi's CA
+    # bundle, which also works on macOS Pythons without a system store. Turning
+    # this off is an explicit, insecure opt-out; there is no automatic fallback.
+    ssl_context: bool | ssl.SSLContext
     if not config.ssl_verify:
+        log.warning(
+            "dukascopy.ssl_verify_disabled",
+            insecure=True,
+            detail="TLS certificate verification is disabled: downloaded data "
+                   "could be altered in transit without detection",
+        )
         ssl_context = False
     else:
-        import ssl as _ssl
-
-        ssl_context = _ssl.create_default_context(cafile=certifi.where())
+        ssl_context = ssl.create_default_context(cafile=certifi.where())
 
     results: dict[datetime, bytes] = {}
 
@@ -418,11 +511,15 @@ class DukascopyDataSource(DataSource):
     - Async concurrent downloads with configurable parallelism
     - Local bi5 file cache for resumable/incremental downloads
     - Exponential backoff retry on transient failures
-    - SSL certificate handling via certifi (macOS fix)
+    - TLS certificate verification on by default (certifi CA bundle)
     """
 
     def __init__(self, config: DukascopyConfig | None = None) -> None:
-        self.config = config or DukascopyConfig()
+        # No explicit config: use the platform settings (QD_DUKASCOPY__* / .env).
+        self.config = config or platform_settings.dukascopy
+        # Outcome of the latest fetch_ohlcv call (None before the first call or
+        # when it raised): total, downloaded, cached, empty, failed, failed_hours.
+        self.last_fetch_report: dict | None = None
 
     @property
     def source_name(self) -> str:
@@ -443,6 +540,7 @@ class DukascopyDataSource(DataSource):
         This method is synchronous (matches the DataSource ABC) but
         internally runs an async event loop for concurrent downloads.
         """
+        self.last_fetch_report = None
         if symbol not in DUKASCOPY_SYMBOLS:
             raise ValueError(
                 f"Symbol '{symbol}' not available on Dukascopy. "
@@ -481,6 +579,11 @@ class DukascopyDataSource(DataSource):
         except (httpx.ConnectTimeout, httpx.TimeoutException, OSError) as e:
             err = str(e) or type(e).__name__
             log.error("dukascopy.download_range_failed", symbol=symbol, error=err)
+            # The whole range failed: every requested hour is a failed hour.
+            self.last_fetch_report = {
+                "total": len(hours), "downloaded": 0, "cached": 0, "empty": 0,
+                "failed": len(hours), "failed_hours": list(hours),
+            }
             return _empty_ohlcv_df()
 
         log.info(
@@ -496,11 +599,36 @@ class DukascopyDataSource(DataSource):
             mb=f"{stats.bytes_downloaded / 1024 / 1024:.1f}",
         )
 
-        if stats.failed > 0:
+        # Decompress and parse all results into ticks. Payloads were validated on
+        # download or cache read; any that still fail are counted as failed hours.
+        all_ticks: list[pl.DataFrame] = []
+        corrupt_hours: list[datetime] = []
+        for hour_dt, compressed in sorted(results.items()):
+            raw = decompress_bi5(compressed)
+            ticks = parse_bi5(raw, hour_dt, point_value) if raw is not None else None
+            if raw is None or (ticks is None and len(raw) > 0):
+                log.warning("dukascopy.corrupt_payload", symbol=symbol,
+                            hour=hour_dt.isoformat(), size=len(compressed))
+                corrupt_hours.append(hour_dt)
+                continue
+            if ticks is not None and not ticks.is_empty():
+                all_ticks.append(ticks)
+
+        failed = sorted(set(stats.failed_hours) | set(corrupt_hours))
+        self.last_fetch_report = {
+            "total": stats.total,
+            "downloaded": stats.downloaded,
+            "cached": stats.cached_hits,
+            "empty": stats.empty,
+            "failed": len(failed),
+            "failed_hours": failed,
+        }
+        failed_hours = stats.failed + len(corrupt_hours)
+        if failed_hours > 0:
             log.warning(
                 "dukascopy.incomplete",
                 symbol=symbol,
-                failed_hours=stats.failed,
+                failed_hours=failed_hours,
             )
 
         if not results:
@@ -511,16 +639,6 @@ class DukascopyDataSource(DataSource):
                 end=str(end),
             )
             return _empty_ohlcv_df()
-
-        # Decompress and parse all results into ticks
-        all_ticks: list[pl.DataFrame] = []
-        for hour_dt, compressed in sorted(results.items()):
-            raw = decompress_bi5(compressed)
-            if raw is None:
-                continue
-            ticks = parse_bi5(raw, hour_dt, point_value)
-            if ticks is not None and not ticks.is_empty():
-                all_ticks.append(ticks)
 
         if not all_ticks:
             return _empty_ohlcv_df()

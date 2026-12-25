@@ -6,15 +6,18 @@ import os
 import pandas as pd
 import streamlit as st
 
+from engine.notices import WALKFORWARD_NOTICE_IDS
 from strategy import IndicatorComboStrategy
 from ui import charts, components
-from ui.state import add_history, get_state
+from ui.state import add_history, get_state, slim_output
 
 
 def render_wf_results(out: dict, key_prefix: str = "wf") -> None:
     """Render full walk-forward results (shared with history viewer)."""
     wf_result = out["_internals"]["wf_result"]
     target = out["target"]
+
+    components.show_notices(*WALKFORWARD_NOTICE_IDS)
 
     # Summary cards
     bc1, bc2, bc3, bc4 = st.columns(4)
@@ -112,20 +115,19 @@ def render_wf_results(out: dict, key_prefix: str = "wf") -> None:
     with st.expander("All OOS Metrics", expanded=False):
         components.show_metrics_grid(out["metrics"])
 
-    # Download report
-    from services.report_export import ReportExporter
-    html = ReportExporter().generate_html(
-        title=f"Walk-Forward Report — {out['strategy']}",
-        equity_curve=wf_result.equity_curve,
-        metrics=out["metrics"],
-        trades=wf_result.trades if len(wf_result.trades) > 0 else None,
-        benchmark=benchmark,
-    )
-    st.download_button(
-        "Download Report", html,
-        "walkforward_report.html", "text/html",
-        key=f"{key_prefix}_download",
-    )
+    # Download report (generated on demand, not per rerun)
+    def _report() -> str:
+        from services.report_export import ReportExporter
+        return ReportExporter().generate_html(
+            title=f"Walk-Forward Report — {out['strategy']}",
+            equity_curve=wf_result.equity_curve,
+            metrics=out["metrics"],
+            trades=wf_result.trades if len(wf_result.trades) > 0 else None,
+            benchmark=benchmark,
+        )
+
+    components.report_download(_report, "walkforward_report.html",
+                               key=f"{key_prefix}_report")
 
 
 def render(tab, ctx: dict) -> None:
@@ -272,7 +274,9 @@ def render(tab, ctx: dict) -> None:
                       f"target={wf_target} · {os.path.basename(ctx['data_path'])}",
                 metrics=out["metrics"],
                 equity_curve=out["_internals"]["wf_result"].equity_curve,
-                full_output=out,
+                # History has no walk-forward detail view; internals (which
+                # pin the full price DataFrame) are not needed.
+                full_output=slim_output(out),
             )
 
         if get_state("wf_result") is not None:

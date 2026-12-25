@@ -16,7 +16,9 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+import sqlite3
 import threading
+import time
 
 import numpy as np
 import pandas as pd
@@ -288,6 +290,239 @@ class TestDelete:
 
 
 # ================================================================== #
+#  run_id validation (CodeQL path injection, storage/store.py)        #
+# ================================================================== #
+
+def _tamper_run_id(db: str, old: str, new: str) -> None:
+    """Rewrite a stored run_id directly in SQLite (a tampered database)."""
+    con = sqlite3.connect(db)
+    try:
+        con.execute("UPDATE runs SET run_id = ? WHERE run_id = ?", (new, old))
+        con.commit()
+    finally:
+        con.close()
+
+
+def _row_count(db: str, run_id) -> int:
+    con = sqlite3.connect(db)
+    try:
+        return con.execute(
+            "SELECT COUNT(*) FROM runs WHERE run_id = ?", (run_id,)).fetchone()[0]
+    finally:
+        con.close()
+
+
+# RunStore.save() creates run_id = uuid4().hex[:16]: exactly 16 lowercase hex.
+_BAD_RUN_IDS = [
+    "", "nonexistent", "0" * 15, "0" * 17,
+    "ABCDEF0123456789",                           # uppercase
+    "0123456789abcdeg",                           # non-hex letter
+    "0123456789abcdef\n",                         # trailing newline
+    "../evil", "..\\evil", "/0123456789abcdef",
+    "0123456789abcde/", "0123456789abcde\\", "0123456789abcde\x00",
+]
+_NON_STRING_RUN_IDS = [None, 1234567890123456, b"0123456789abcdef",
+                       ["0123456789abcdef"]]
+
+
+class TestRunIdValidation:
+    """A run_id reaches the artifact file paths
+    ``<artifact_dir>/{run_id}_{name}{ext}``. Only the RunStore.save() format
+    (16 lowercase hex characters) may do so: anything else would let a
+    stored or supplied id name a file outside ``artifact_dir``."""
+
+    def test_tampered_row_cannot_delete_outside_artifact(self, tmp_store, tmp_path):
+        """artifact_dir = tmp/artifacts, so run_id "../evil" maps to
+        tmp/artifacts/../evil_equity.csv = tmp/evil_equity.csv, outside the
+        artifact directory. A database row with that id exists, so the row
+        check alone does not stop the unlink: delete must refuse the id
+        (False), leave the row in place and leave both outside files."""
+        rid = tmp_store.save(_make_dummy_response())
+        db = str(tmp_path / "test.db")
+        _tamper_run_id(db, rid, "../evil")
+        outside = [tmp_path / "evil_equity.csv", tmp_path / "evil_trades.csv"]
+        for p in outside:
+            p.write_text("sentinel")
+        assert tmp_store.delete("../evil") is False
+        assert all(p.read_text() == "sentinel" for p in outside)
+        assert _row_count(db, "../evil") == 1
+
+    def test_traversal_id_does_not_load_outside_artifact(self, tmp_store, tmp_path):
+        """tmp/evil_equity.csv and tmp/evil_trades.csv are readable artifacts
+        outside tmp/artifacts; "../evil" must not resolve to them."""
+        pd.DataFrame({"equity": [1.0, 2.0, 3.0]}).to_csv(tmp_path / "evil_equity.csv")
+        pd.DataFrame({"pnl": [1.0]}).to_csv(tmp_path / "evil_trades.csv")
+        assert tmp_store._find_artifact("../evil", "equity") is None
+        assert tmp_store._find_artifact("../evil", "trades") is None
+        assert tmp_store.load_equity("../evil") is None
+        assert tmp_store.load_trades("../evil") is None
+
+    @pytest.mark.parametrize("bad", [
+        "../evil",                                # outside artifact_dir
+        "..\\evil",                               # literal name on POSIX
+        "ABCDEF0123456789",                       # uppercase
+        "0123456789abcde/",                       # a subdirectory
+        "0123456789abcdef\n",                     # trailing newline
+    ], ids=repr)
+    def test_tampered_row_and_planted_file_are_left_alone(
+        self, tmp_store, tmp_path, bad,
+    ):
+        """A row with *bad* exists and a readable artifact sits at the exact
+        path the unvalidated code would use, os.path.join(artifact_dir,
+        f"{bad}_equity.csv"). Unvalidated, delete() would remove both and
+        load_equity() would read the file; validated, nothing is touched."""
+        rid = tmp_store.save(_make_dummy_response())
+        db = str(tmp_path / "test.db")
+        _tamper_run_id(db, rid, bad)
+        target = os.path.join(str(tmp_store._artifact_dir), f"{bad}_equity.csv")
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        pd.DataFrame({"equity": [1.0, 2.0]}).to_csv(target)
+        assert tmp_store.load_equity(bad) is None
+        assert tmp_store.delete(bad) is False
+        assert os.path.exists(target)
+        assert _row_count(db, bad) == 1
+
+    @pytest.mark.parametrize("bad", _BAD_RUN_IDS + _NON_STRING_RUN_IDS, ids=repr)
+    def test_invalid_ids_are_rejected_without_side_effects(
+        self, tmp_store, sample_response, bad,
+    ):
+        """Regression guard (most cases also held before validation): no
+        row has *bad*, so nothing may change for the stored valid run."""
+        rid = tmp_store.save(sample_response)
+        assert tmp_store.delete(bad) is False
+        assert tmp_store._find_artifact(bad, "equity") is None
+        assert tmp_store._find_artifact(bad, "trades") is None
+        assert tmp_store.load_equity(bad) is None
+        assert tmp_store.load_trades(bad) is None
+        # The valid run and its artifacts are untouched.
+        assert tmp_store.get(rid) is not None
+        assert tmp_store.load_equity(rid) is not None
+        assert tmp_store.load_trades(rid) is not None
+
+    @pytest.mark.parametrize("bad", ["../evil", "ABCDEF0123456789", "", None], ids=repr)
+    def test_artifact_path_rejects_invalid_id(self, tmp_store, bad):
+        """_artifact_path is only called by save() with its own generated id;
+        any other id is a programming error, so it raises."""
+        with pytest.raises(ValueError, match="invalid run_id"):
+            tmp_store._artifact_path(bad, "equity")
+
+    def test_entry_path_helper(self, tmp_path):
+        """_entry_path (added with the delete() symlink fix) returns only a
+        direct child of the resolved base, without resolving the entry: a
+        symlink entry comes back as the link's own path."""
+        from storage.store import _entry_path
+
+        base = tmp_path / "artifacts"
+        base.mkdir()
+        real = os.path.realpath(str(base))
+        (tmp_path / "artifacts_evil").mkdir()
+        (base / "link_equity.csv").symlink_to(tmp_path / "elsewhere.csv")
+        assert _entry_path(base, "x_equity.csv") == os.path.join(real, "x_equity.csv")
+        assert _entry_path(base, "link_equity.csv") == os.path.join(real, "link_equity.csv")
+        for bad in ("../artifacts_evil/x", "../x", "sub/x", "", ".", "..",
+                    os.path.abspath(os.sep)):
+            assert _entry_path(base, bad) is None, bad
+
+    def test_contained_path_helper(self, tmp_path):
+        """Unit test of the containment helper added by this fix (no pre-fix
+        equivalent). Containment is by whole path component: a sibling
+        directory whose name starts with the artifact directory's name is
+        outside it."""
+        from storage.store import _contained_path
+
+        base = str(tmp_path / "artifacts")
+        (tmp_path / "artifacts_evil").mkdir()
+        real = os.path.realpath(base)
+        assert _contained_path(base, "x_equity.csv") == os.path.join(real, "x_equity.csv")
+        assert _contained_path(base + os.sep, "x_equity.csv") == os.path.join(real, "x_equity.csv")
+        assert _contained_path(base, "b/../c") == os.path.join(real, "c")
+        for escape in ("../artifacts_evil/x_equity.csv", "../x_equity.csv",
+                       "a/../../x_equity.csv", ".", "", os.path.abspath(os.sep)):
+            assert _contained_path(base, escape) is None, escape
+        root = os.path.abspath(os.sep)                 # a filesystem root as base
+        assert _contained_path(root, "x") == os.path.join(root, "x")
+        for itself in ("", ".", ".."):                 # the root itself is not inside it
+            assert _contained_path(root, itself) is None, itself
+
+    def test_symlink_inside_artifact_dir_leading_out_is_refused(
+        self, tmp_store, tmp_path, sample_response,
+    ):
+        """A stored run's artifact is a symlink to a file outside
+        artifact_dir. The target is not loaded; delete() removes the link
+        (the run's own directory entry) and leaves the outside file intact."""
+        rid = tmp_store.save(sample_response)
+        link = tmp_store._find_artifact(rid, "equity")
+        outside = tmp_path / "outside_equity.csv"
+        pd.DataFrame({"equity": [1.0]}).to_csv(outside)
+        link.unlink()
+        link.symlink_to(outside)
+        assert tmp_store._find_artifact(rid, "equity") is None
+        assert tmp_store.load_equity(rid) is None
+        assert tmp_store.delete(rid) is True
+        assert not os.path.lexists(link)
+        assert outside.read_text().startswith(",equity")
+
+    def test_delete_removes_symlink_not_another_runs_artifact(
+        self, tmp_store, sample_response,
+    ):
+        """Run A's equity artifact is a symlink to run B's equity file (both
+        inside artifact_dir). delete(A) must remove A's directory entry, the
+        link, never the file it points to: B keeps its artifact."""
+        a, b = tmp_store.save(sample_response), tmp_store.save(sample_response)
+        link = tmp_store._find_artifact(a, "equity")
+        target = tmp_store._find_artifact(b, "equity")
+        link.unlink()
+        link.symlink_to(target)
+        assert tmp_store.delete(a) is True
+        assert not os.path.lexists(link)
+        assert target.is_file() and not target.is_symlink()
+        assert tmp_store.load_equity(b) is not None
+        assert tmp_store.get(b) is not None
+
+    def test_artifact_dir_with_dotdot_after_symlink(self, tmp_path, sample_response):
+        """Regression guard for valid ids: passes on the pre-fix code, and
+        fails on a lexical (normpath-only) containment helper.
+
+        artifact_dir = T/link/../artifacts with link -> T/real/deep: the
+        kernel resolves it to T/real/artifacts, where save() writes. Load
+        and delete must use that same directory (a lexical normpath would
+        give T/artifacts and miss the files)."""
+        (tmp_path / "real" / "deep").mkdir(parents=True)
+        (tmp_path / "link").symlink_to(tmp_path / "real" / "deep")
+        art = os.path.join(str(tmp_path / "link"), "..", "artifacts")
+        store = RunStore(db_path=str(tmp_path / "t.db"), artifact_dir=art)
+        try:
+            rid = store.save(sample_response)
+            written = list((tmp_path / "real" / "artifacts").glob(f"{rid}_*"))
+            assert written, "save() writes under the kernel-resolved directory"
+            assert store.load_equity(rid) is not None
+            assert store.load_trades(rid) is not None
+            assert store.delete(rid) is True
+            assert not any(p.exists() for p in written)
+        finally:
+            store.close()
+
+    def test_valid_id_round_trip_unchanged(self, tmp_store, sample_response):
+        """The save/get/load/delete cycle and the manifest's artifact_paths
+        strings are unchanged for ids created by save()."""
+        import re
+
+        rid = tmp_store.save(sample_response)
+        assert re.fullmatch(r"[0-9a-f]{16}", rid)
+        rec = tmp_store.get(rid)
+        eq_path = tmp_store._find_artifact(rid, "equity")
+        assert eq_path is not None and eq_path.parent == tmp_store._artifact_dir.resolve()
+        assert rec.manifest["artifact_paths"]["equity"] == str(
+            tmp_store._artifact_dir / eq_path.name)
+        assert tmp_store._artifact_path(rid, "equity") == tmp_store._artifact_dir / eq_path.name
+        assert tmp_store.load_equity(rid) is not None
+        assert tmp_store.delete(rid) is True
+        assert tmp_store.get(rid) is None
+        assert tmp_store._find_artifact(rid, "equity") is None
+        assert tmp_store._find_artifact(rid, "trades") is None
+
+
+# ================================================================== #
 #  Tags                                                                #
 # ================================================================== #
 
@@ -360,6 +595,242 @@ class TestConcurrency:
         store = RunStore(db_path=db)
         total = len(store.query(limit=999))
         assert total == n_threads * n_writes
+        store.close()
+
+
+# ================================================================== #
+#  Cross-process writers (G-05)                                        #
+# ================================================================== #
+
+_SQLITE_CONNECT = sqlite3.connect   # unpatched, for the interfering writer
+
+
+def _interleave_once(conn, trigger, db, sql, args=()):
+    """Run ``sql`` from a second connection when ``conn`` starts ``trigger``.
+
+    This stands in for another process writing at that moment. The second
+    connection waits at most 0.2 s; if the store holds the write lock it is
+    "blocked" and runs later via ``state["pending"]``.
+    """
+    state = {"fired": False, "outcome": None, "rowcount": None,
+             "pending": None, "error": None}
+
+    def other():
+        c = _SQLITE_CONNECT(db, timeout=0.2)
+        try:
+            cur = c.execute(sql, args)
+            c.commit()
+            return cur.rowcount
+        finally:
+            c.close()
+
+    # sqlite3 swallows exceptions raised in a trace callback, so record
+    # them in state["error"] for the test to assert on.
+    def trace(stmt):
+        if state["fired"] or not stmt.lstrip().upper().startswith(trigger):
+            return
+        state["fired"] = True
+        try:
+            state["rowcount"] = other()
+            state["outcome"] = "ran"
+        except sqlite3.OperationalError as e:
+            if "locked" in str(e):
+                state["outcome"] = "blocked"
+                state["pending"] = other
+            else:
+                state["error"] = e
+        except Exception as e:
+            state["error"] = e
+
+    conn.set_trace_callback(trace)
+    return state
+
+
+def _mp_worker(db, wid, n, barrier, q):
+    """Process body: open a fresh shared DB, save n runs, then tag run #1.
+
+    On any error the barrier is aborted, so the other workers stop instead
+    of waiting forever and the test fails promptly.
+    """
+    errors = []
+    try:
+        barrier.wait(timeout=60)
+        store = RunStore(db_path=db)
+        for _ in range(n):
+            store.save(_make_dummy_response(), run_type="backtest",
+                       save_equity=False, save_trades=False)
+        barrier.wait(timeout=60)
+        first = store.query(order="asc", limit=1)[0].run_id
+        for j in range(n):
+            store.add_tags(first, [f"w{wid}_{j}"])
+        store.close()
+    except Exception as e:
+        barrier.abort()
+        errors.append(f"{type(e).__name__}: {e}")
+    q.put(errors)
+
+
+class TestCrossProcess:
+    """G-05. RunStore is shared by the Streamlit UI, the API and CLI runs,
+    which are separate processes. ``_WRITE_LOCK`` is process-local, so
+    cross-process safety rests on SQLite locking alone. Definition: N
+    writers that each add k runs and k distinct tags to one run must leave
+    exactly N*k runs (plus none lost) and N*k tags, with no writer raising.
+    """
+
+    def test_open_waits_for_a_writer_on_a_new_db(self, tmp_path):
+        """A first-time open must wait for another connection's write lock.
+
+        Hand derivation: connection A creates the file in the default
+        rollback-journal mode and holds ``BEGIN IMMEDIATE`` for 0.3 s.
+        Switching to WAL needs that lock. The store's 30 s busy timeout
+        should make the open wait about 0.3 s and then succeed, leaving
+        journal_mode = wal. Before G-05, SQLite did not apply the busy
+        handler to ``PRAGMA journal_mode=WAL``, so the open raised
+        "database is locked" after 0 s. That is the fresh-DB race between
+        two processes.
+        """
+        db = str(tmp_path / "fresh.db")
+        a = sqlite3.connect(db, isolation_level=None, check_same_thread=False)
+        a.execute("CREATE TABLE warmup (x)")
+        a.execute("BEGIN IMMEDIATE")
+        threading.Timer(0.3, lambda: a.execute("COMMIT")).start()
+        t0 = time.monotonic()
+        store = RunStore(db_path=db)
+        waited = time.monotonic() - t0
+        a.close()
+        mode = store._conn.execute("PRAGMA journal_mode").fetchone()[0]
+        store.close()
+        assert mode == "wal"
+        assert waited >= 0.25
+
+    def test_add_tags_keeps_a_concurrent_tag(self, tmp_store, tmp_path):
+        """add_tags must not overwrite a tag another process wrote meanwhile.
+
+        Start: tags = "a". The store adds "b" while another writer appends
+        "other" right when the store issues its UPDATE. Either order of
+        two serialised read-modify-writes gives {a, b, other}. Before
+        G-05 the store read "a" outside any transaction, the other writer
+        committed "a,other", and the store then wrote "a,b": a lost update.
+        """
+        run_id = tmp_store.save(_make_dummy_response(), tags=["a"])
+        db = str(tmp_path / "test.db")
+        state = _interleave_once(
+            tmp_store._conn, "UPDATE RUNS SET TAGS", db,
+            "UPDATE runs SET tags = tags || ',other' WHERE run_id = ?",
+            (run_id,),
+        )
+        tmp_store.add_tags(run_id, ["b"])
+        assert state["fired"] and state["error"] is None
+        if state["pending"]:
+            state["pending"]()
+        assert sorted(tmp_store.get(run_id).tags) == ["a", "b", "other"]
+
+    def test_delete_reports_only_its_own_deletion(self, tmp_store, tmp_path):
+        """delete() returns True only if this call removed the row.
+
+        Another writer deletes the same run as the store issues its DELETE.
+        Exactly one of the two may report a deletion: (store True) +
+        (other rowcount) == 1. Before G-05 the store checked existence
+        outside the transaction, so both reported a deletion (1 + 1).
+        """
+        run_id = tmp_store.save(_make_dummy_response())
+        db = str(tmp_path / "test.db")
+        state = _interleave_once(
+            tmp_store._conn, "DELETE FROM RUNS", db,
+            "DELETE FROM runs WHERE run_id = ?", (run_id,),
+        )
+        deleted = tmp_store.delete(run_id)
+        assert state["fired"] and state["error"] is None
+        if state["pending"]:
+            state["rowcount"] = state["pending"]()
+        assert int(deleted) + state["rowcount"] == 1
+        assert tmp_store.get(run_id) is None
+
+    def test_migration_tolerates_a_concurrent_column_add(
+        self, tmp_path, monkeypatch,
+    ):
+        """Two processes upgrading a pre-``status`` DB must both succeed.
+
+        The store checks ``PRAGMA table_info`` and then ALTERs. If another
+        process adds ``status`` in between, an unprotected ALTER fails
+        with "duplicate column name". The check and the ALTER must happen
+        in one write transaction.
+
+        ``sqlite3.connect`` is patched process-wide for the open only; this
+        test runs no other threads.
+        """
+        import storage.store as store_mod
+
+        db = str(tmp_path / "legacy.db")
+        c = sqlite3.connect(db)
+        c.execute(
+            "CREATE TABLE runs (run_id TEXT PRIMARY KEY, run_type TEXT NOT NULL,"
+            " created_at TEXT NOT NULL, strategy TEXT, data_path TEXT,"
+            " config_json TEXT, config_hash TEXT, params_json TEXT,"
+            " metrics_json TEXT, summary TEXT, extra_json TEXT,"
+            " has_equity INTEGER NOT NULL DEFAULT 0,"
+            " has_trades INTEGER NOT NULL DEFAULT 0, tags TEXT)"
+        )
+        c.execute("PRAGMA journal_mode=WAL")
+        c.commit()
+        c.close()
+
+        states = []
+
+        def connect(*a, **kw):
+            conn = _SQLITE_CONNECT(*a, **kw)
+            states.append(_interleave_once(
+                conn, "ALTER TABLE RUNS ADD COLUMN STATUS", db,
+                "ALTER TABLE runs ADD COLUMN status TEXT NOT NULL "
+                "DEFAULT 'completed'",
+            ))
+            return conn
+
+        monkeypatch.setattr(store_mod.sqlite3, "connect", connect)
+        store = RunStore(db_path=db)
+        monkeypatch.undo()
+        assert states and states[0]["fired"] and states[0]["error"] is None
+        cols = {r[1] for r in store._conn.execute("PRAGMA table_info(runs)")}
+        assert {"status", "manifest_json"} <= cols
+        store.close()
+        RunStore(db_path=db).close()
+
+    def test_processes_lose_no_runs_or_tags(self, tmp_path):
+        """6 spawned processes share one new DB: each opens it at the same
+        moment, saves 10 runs, then adds 10 distinct tags to the first run.
+        Expected: no errors, 60 runs, 60 tags. Before G-05 (measured
+        2026-12-22, 8 processes, 25 saves then 20 tags each): "database
+        is locked" on open in 3/3 trials, and 140 of 160 tags lost in 3/3
+        trials.
+        """
+        import multiprocessing as mp
+
+        ctx = mp.get_context("spawn")
+        db = str(tmp_path / "shared.db")
+        n_proc, n = 6, 10
+        barrier = ctx.Barrier(n_proc)
+        q = ctx.Queue()
+        procs = [ctx.Process(target=_mp_worker, args=(db, w, n, barrier, q),
+                             daemon=True)
+                 for w in range(n_proc)]
+        errors = []
+        try:
+            for p in procs:
+                p.start()
+            for _ in procs:
+                errors += q.get(timeout=90)
+        finally:
+            for p in procs:
+                p.join(timeout=10)
+                if p.is_alive():
+                    p.terminate()
+                    p.join()
+        assert errors == []
+        store = RunStore(db_path=db)
+        runs = store.query(order="asc", limit=999)
+        assert len(runs) == n_proc * n
+        assert len(runs[0].tags) == n_proc * n
         store.close()
 
 

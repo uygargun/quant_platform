@@ -1,7 +1,7 @@
 """
 Layer 2 — Research Pipeline.
 
-Runs N trials of: generate combo → GridOptimizer → validate → score.
+Runs N trials of: generate combo → BayesianOptimizer → validate → score.
 Then selects the top-K approved, decorrelated strategies.
 
 Supports optional holdout split (train/test) so optimisation never
@@ -9,6 +9,7 @@ touches the evaluation data.
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import math
@@ -16,12 +17,15 @@ import traceback
 from dataclasses import dataclass, field
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from config import BacktestConfig
 from engine.approval import StrategyValidator
 from engine.backtest import Backtester
-from engine.optimizer import GridOptimizer
+from engine.bayesian_optimizer import BayesianOptimizer
+from engine.metrics import effective_periods, kurtosis, skewness
+from engine.optimizer import _CONFIG_PARAMS
 from engine.regime import per_regime_metrics, robustness_score
 from engine.validation import deflated_sharpe
 from engine.walkforward import WalkForwardOptimizer
@@ -79,15 +83,21 @@ class TrialResult:
     trial_id: int
     indicator_names: list[str]
     best_params: dict
-    sharpe: float
-    deflated_sharpe: float
-    robustness: float
+    sharpe: float                 # of the selection evidence (in-sample or WF OOS)
+    deflated_sharpe: float | None  # this candidate's own search; None = uncomputable (N-01)
+    robustness: float | None      # None = no component tested (A-20)
     approval: object              # ApprovalDecision
     equity_curve: pd.Series
     metrics: dict
     trial_accounting: TrialAccounting = field(default_factory=TrialAccounting)
-    is_holdout: bool = False
+    is_holdout: bool = False      # True when the evidence above is out-of-sample (WF)
     validation_report: dict | None = None
+    # C-02: DSR deflated over every trial of the whole pipeline; approval,
+    # robustness and ranking use it. None = uncomputable.
+    pipeline_deflated_sharpe: float | None = None
+    # C-02: locked final holdout, evaluated once and only for selected
+    # strategies; reported, never used for selection or approval.
+    holdout_metrics: dict | None = None
 
     @property
     def decision(self) -> str:
@@ -99,8 +109,9 @@ class TrialResult:
             "indicators": self.indicator_names,
             "best_params": _serializable(self.best_params),
             "sharpe": float(self.sharpe),
-            "deflated_sharpe": float(self.deflated_sharpe),
-            "robustness": float(self.robustness),
+            "deflated_sharpe": _opt_float(self.deflated_sharpe),
+            "pipeline_deflated_sharpe": _opt_float(self.pipeline_deflated_sharpe),
+            "robustness": _opt_float(self.robustness),
             "decision": self.decision,
             "confidence": float(self.approval.confidence),
             "reasons": self.approval.reasons,
@@ -108,6 +119,7 @@ class TrialResult:
             "trial_accounting": self.trial_accounting.to_dict(),
             "validation_report": self.validation_report,
             "metrics": _serializable(self.metrics),
+            "holdout_metrics": _serializable(self.holdout_metrics),
         }
 
 
@@ -146,10 +158,28 @@ class ResearchResult:
                 lines.append(
                     f"  #{t.trial_id:>3d}  "
                     f"sharpe={t.sharpe:+.3f}  "
-                    f"DSR={t.deflated_sharpe:.3f}  "
-                    f"robustness={t.robustness:.1f}  "
+                    f"DSR={_fmt(t.pipeline_deflated_sharpe, '.3f')}  "
+                    f"robustness={_fmt(t.robustness, '.1f')}  "
                     f"[{', '.join(t.indicator_names)}]"
                 )
+                lines.append(f"          params={t.best_params}")
+                if t.holdout_metrics is not None:
+                    lines.append(f"          holdout sharpe="
+                                 f"{t.holdout_metrics.get('sharpe', float('nan')):+.3f}")
+        elif self.all_trials:
+            # No approved strategies — show best 3 by Sharpe anyway
+            lines.append("")
+            lines.append("No strategies approved. Best 3 by Sharpe:")
+            ranked = sorted(self.all_trials, key=lambda t: t.sharpe, reverse=True)
+            for t in ranked[:3]:
+                lines.append(
+                    f"  #{t.trial_id:>3d}  "
+                    f"sharpe={t.sharpe:+.3f}  "
+                    f"DSR={_fmt(t.pipeline_deflated_sharpe, '.3f')}  "
+                    f"robustness={_fmt(t.robustness, '.1f')}  "
+                    f"[{', '.join(t.indicator_names)}]"
+                )
+                lines.append(f"          params={t.best_params}")
         return "\n".join(lines)
 
     def failure_summary(self) -> str:
@@ -199,6 +229,78 @@ class ResearchResult:
 _MIN_TRIALS_BEFORE_ABORT_CHECK = 3
 
 
+@dataclass
+class _TrialWork:
+    """One candidate's search output, before pipeline-level deflation."""
+
+    trial_id: int
+    indicator_names: list[str]
+    strategy_cls: type
+    best_params: dict
+    eval_result: Any              # Result (in-sample) or WalkForwardResult
+    accounting: TrialAccounting
+    dsr: float                    # candidate-level DSR
+    trial_sharpes: np.ndarray     # annualized Sharpes of the trials searched
+    validation_report: dict | None = None
+
+
+def _dsr_of(result, observed: float, n_trials: int, sharpe_std: float, p: int) -> float:
+    """DSR of ``observed`` (the Sharpe of ``result``'s equity) against
+    ``n_trials`` trials with Sharpe dispersion ``sharpe_std`` (annualized)."""
+    eq = result.equity_curve
+    rets = eq.pct_change().fillna(0.0)
+    p_eval = (getattr(result, "_periods_per_year", 0) or getattr(result, "periods_per_year", 0)
+              or effective_periods(p, eq.index))
+    return deflated_sharpe(
+        observed_sharpe=observed,
+        n_bars=len(eq),
+        n_trials=n_trials,
+        skew=skewness(rets),
+        kurt=kurtosis(rets),
+        sharpe_std=sharpe_std,
+        periods_per_year=p_eval,
+    )
+
+
+def _opt_float(x) -> float | None:
+    return None if x is None else float(x)
+
+
+def _fmt(x, spec: str) -> str:
+    return "n/a" if x is None else format(x, spec)
+
+
+def walkforward_dsr(wf_result, n_trials: int, cfg_periods_per_year: int) -> float:
+    """DSR of a walk-forward's stitched OOS Sharpe (A-02).
+
+    Trial dispersion (user decision 2026-12-19): the pooled per-period Sharpes
+    of every grid trial the folds evaluated (``train_trial_sharpes_pp``),
+    rescaled to the evaluation P. Skew/kurtosis are those of the OOS returns.
+    NaN when fewer than 2 finite trial Sharpes exist and n_trials > 1.
+    """
+    eq = wf_result.equity_curve
+    oos_rets = eq.pct_change().fillna(0.0)
+    # WF-P: the walk-forward's own P (one per run), not one re-inferred from
+    # the stitched OOS index.
+    p_eval = (wf_result._periods_per_year if wf_result._periods_per_year > 0
+              else effective_periods(cfg_periods_per_year, eq.index))
+    pooled = np.concatenate(
+        [np.asarray(w.train_trial_sharpes_pp, float) for w in wf_result.windows]
+    ) if wf_result.windows else np.array([])
+    pooled = pooled[np.isfinite(pooled)]
+    trial_std = (float(np.std(pooled, ddof=1)) * math.sqrt(p_eval)
+                 if len(pooled) > 1 else float("nan"))
+    return deflated_sharpe(
+        observed_sharpe=float(wf_result.metrics.get("sharpe", 0.0)),
+        n_bars=len(eq),
+        n_trials=n_trials,
+        skew=skewness(oos_rets),
+        kurt=kurtosis(oos_rets),
+        sharpe_std=trial_std,
+        periods_per_year=p_eval,
+    )
+
+
 class ResearchPipeline:
     """Automated strategy research: generate -> optimise -> validate -> select.
 
@@ -230,16 +332,41 @@ class ResearchPipeline:
         manual_reruns: int = 0,
     ):
         self.df = df
-        self.cfg = cfg or BacktestConfig()
-        self.holdout = holdout
+        # WF-P: one annualization factor for the whole pipeline, from the
+        # full index (optimiser, walk-forward and holdout all use it).
+        base = cfg or BacktestConfig()
+        self.cfg = dataclasses.replace(
+            base, periods_per_year=effective_periods(base.periods_per_year, df.index))
         self.rank_weights = rank_weights
         self.return_corr_threshold = return_corr_threshold
         self.generator = generator or StrategyGenerator(seed=seed)
         self.max_failure_rate = max_failure_rate
         self.validation_config = ValidationConfig.from_dict(validation_config)
+        vc = self.validation_config
+        if vc.step_bars is not None and vc.step_bars < vc.test_bars:
+            # A-25: fail up front instead of failing every trial.
+            raise ValueError(
+                f"validation_config.step_bars={vc.step_bars} < test_bars={vc.test_bars}: "
+                "overlapping walk-forward periods are not supported"
+            )
+        self.seed = seed
         self.dataset_lineage_present = dataset_lineage_present
         self.research_mode = research_mode
         self.manual_reruns = manual_reruns
+
+        # C-02: one locked final holdout, given by ``holdout`` or by
+        # ``validation_config.locked_final_holdout``.
+        for name, frac in (("holdout", holdout),
+                           ("validation_config.locked_final_holdout", vc.locked_final_holdout)):
+            if not 0 <= frac < 1:
+                raise ValueError(f"{name}={frac} must be in [0, 1)")
+        if vc.locked_final_holdout > 0:
+            if holdout > 0 and holdout != vc.locked_final_holdout:
+                raise ValueError(
+                    f"holdout={holdout} and validation_config.locked_final_holdout="
+                    f"{vc.locked_final_holdout} disagree")
+            holdout = vc.locked_final_holdout
+        self.holdout = holdout
 
         # Train / test split
         if 0 < holdout < 1:
@@ -260,23 +387,29 @@ class ResearchPipeline:
         top_k: int = 5,
         progress: bool = False,
     ) -> ResearchResult:
-        all_trials: list[TrialResult] = []
+        """Generate and optimise ``n_trials`` candidates, then (C-02):
+
+        1. deflate each candidate's Sharpe over every trial of the pipeline
+           (``pipeline_deflated_sharpe``);
+        2. score robustness, approve and rank on that train / walk-forward
+           evidence only;
+        3. evaluate the locked final holdout once, for the selected
+           strategies only (reported in ``holdout_metrics``).
+        """
+        works: list[_TrialWork] = []
         failures: list[TrialFailure] = []
         aggregate_accounting = TrialAccounting(manual_reruns=self.manual_reruns)
-        n_ok = 0
-        n_approved = 0
 
         for i in range(n_trials):
-            trial, failure = self._run_trial(i)
+            work, failure = self._run_trial(i)
 
-            if trial is not None:
-                all_trials.append(trial)
-                aggregate_accounting.add(trial.trial_accounting)
-                n_ok += 1
-                if trial.decision == "APPROVED":
-                    n_approved += 1
+            if work is not None:
+                works.append(work)
+                aggregate_accounting.add(work.accounting)
             elif failure is not None:
                 failures.append(failure)
+                # A failed candidate was still tried (C-08 raw attempted rule).
+                aggregate_accounting.add(TrialAccounting(indicator_combinations_attempted=1))
 
             if progress:
                 n_fail = len(failures)
@@ -284,7 +417,7 @@ class ResearchPipeline:
                 fail_str = f"  failed={n_fail}" if n_fail else ""
                 print(
                     f"\r  [{pct:5.1f}%] trial {i+1}/{n_trials}  "
-                    f"ok={n_ok}  approved={n_approved}{fail_str}",
+                    f"ok={len(works)}{fail_str}",
                     end="", flush=True,
                 )
 
@@ -296,17 +429,9 @@ class ResearchPipeline:
                 if rate > self.max_failure_rate:
                     if progress:
                         print()
-                    approved = [t for t in all_trials
-                                if t.decision == "APPROVED"]
-                    selected = self._select(approved, top_k)
-                    partial = ResearchResult(
-                        all_trials=all_trials,
-                        approved=approved,
-                        selected=selected,
-                        failures=failures,
-                        n_requested=n_trials,
-                        trial_accounting=aggregate_accounting,
-                    )
+                    # The locked holdout is not touched by an aborted run.
+                    partial = self._assemble(works, failures, n_trials, top_k,
+                                             aggregate_accounting, use_holdout=False)
                     raise PipelineAbortError(
                         f"Pipeline aborted: failure rate "
                         f"{rate:.0%} ({len(failures)}/{n_attempted}) "
@@ -317,15 +442,31 @@ class ResearchPipeline:
         if progress:
             print()  # newline after progress bar
 
-        approved = [t for t in all_trials if t.decision == "APPROVED"]
-        selected = self._select(approved, top_k)
-
         if failures:
             logger.warning(
                 "Research completed with %d/%d trial failures (%.0f%%)",
                 len(failures), n_trials,
                 len(failures) / n_trials * 100,
             )
+        return self._assemble(works, failures, n_trials, top_k, aggregate_accounting)
+
+    def _assemble(self, works, failures, n_trials, top_k, aggregate,
+                  use_holdout: bool = True) -> ResearchResult:
+        """Pipeline-level deflation, approval, selection, then the locked
+        holdout for the selected strategies (C-02)."""
+        pooled = (np.concatenate([w.trial_sharpes for w in works])
+                  if works else np.array([]))
+        pooled = pooled[np.isfinite(pooled)]
+        pooled_std = float(np.std(pooled, ddof=1)) if len(pooled) > 1 else float("nan")
+        n_total = aggregate.total_effective_trials
+
+        all_trials = [self._finalize(w, n_total, pooled_std) for w in works]
+        approved = [t for t in all_trials if t.decision == "APPROVED"]
+        selected = self._select(approved, top_k)
+        by_id = {w.trial_id: w for w in works}
+        if use_holdout:
+            for t in selected:
+                t.holdout_metrics = self._evaluate_holdout(by_id[t.trial_id])
 
         return ResearchResult(
             all_trials=all_trials,
@@ -333,13 +474,20 @@ class ResearchPipeline:
             selected=selected,
             failures=failures,
             n_requested=n_trials,
-            trial_accounting=aggregate_accounting,
+            trial_accounting=aggregate,
             validation_report={
                 "method": (
                     self.validation_config.method
-                    if self.research_mode else "legacy_holdout_or_in_sample"
+                    if self.research_mode else "legacy_in_sample"
                 ),
                 "research_mode": self.research_mode,
+                "selection_deflation": {
+                    "n_trials": n_total,
+                    "trial_sharpe_std": None if math.isnan(pooled_std) else pooled_std,
+                },
+                "locked_holdout_fraction": self.holdout,
+                "holdout_evaluated_for": [t.trial_id for t in selected
+                                          if t.holdout_metrics is not None],
             },
         )
 
@@ -349,27 +497,27 @@ class ResearchPipeline:
 
     def _run_trial(
         self, trial_id: int,
-    ) -> tuple[TrialResult | None, TrialFailure | None]:
-        """Run one trial. Returns (result, None) on success or
-        (None, failure) on error. Never swallows KeyboardInterrupt
-        or SystemExit."""
+    ) -> tuple[_TrialWork | None, TrialFailure | None]:
+        """Search one candidate on the training data (never the holdout).
+        Returns (work, None) on success or (None, failure) on error. Never
+        swallows KeyboardInterrupt or SystemExit."""
         try:
             candidate = self.generator.generate(self._train)
             strategy_cls = candidate.build_strategy_cls()
 
-            # 1. Optimise on train
-            combo_trials = 1
-            grid_size = _grid_size(candidate.param_grid)
-            accounting = TrialAccounting(
-                indicator_combinations_attempted=combo_trials,
-                parameter_combinations_tested=grid_size,
-            )
+            # 1. Optimise on train. Trial accounting counts what is actually
+            #    tested (N-04): the discrete grid's combinations for
+            #    walk-forward, the Bayesian trials attempted otherwise; +1 for
+            #    the indicator combination on both paths (C-08 rule).
+            accounting = TrialAccounting(indicator_combinations_attempted=1)
+            p = self.cfg.periods_per_year
 
             if self.research_mode:
                 vc = self.validation_config
+                accounting.parameter_combinations_tested = _grid_size(candidate.grid)
                 wfo = WalkForwardOptimizer(
                     strategy_cls,
-                    candidate.param_grid,
+                    candidate.grid,
                     self._train,
                     cfg=self.cfg,
                     train_bars=vc.train_bars,
@@ -378,84 +526,48 @@ class ResearchPipeline:
                     embargo_bars=vc.embargo_bars,
                     min_folds=vc.min_folds,
                 )
-                wf_result = wfo.run(target="sharpe")
-                eval_result = wf_result
-                is_holdout = True
-                dsr = deflated_sharpe(
-                    observed_sharpe=float(wf_result.metrics.get("sharpe", 0.0)),
-                    n_bars=len(wf_result.equity_curve),
-                    n_trials=accounting.total_effective_trials,
-                )
+                eval_result = wfo.run(target="sharpe")
+                dsr = walkforward_dsr(eval_result, accounting.total_effective_trials, p)
                 best_params = (
-                    wf_result.windows[-1].best_params if wf_result.windows else {}
+                    eval_result.windows[-1].best_params if eval_result.windows else {}
                 )
+                trial_sharpes = (np.concatenate(
+                    [np.asarray(w.train_trial_sharpes_pp, float) for w in eval_result.windows])
+                    * math.sqrt(eval_result._periods_per_year or p)
+                    if eval_result.windows else np.array([]))
                 validation_report = {
                     "method": vc.method,
-                    "folds": len(wf_result.windows),
+                    "folds": len(eval_result.windows),
                     "embargo_bars": vc.embargo_bars,
-                    "oos_ratio": wf_result.is_oos_ratio,
+                    "oos_ratio": eval_result.is_oos_ratio,
                 }
             else:
-                opt = GridOptimizer(
+                opt = BayesianOptimizer(
                     strategy_cls, candidate.param_grid,
                     self._train, cfg=self.cfg,
                 )
-                opt_result = opt.run(target="sharpe")
+                opt_result = opt.run(target="sharpe", n_trials=100, pruning=False,
+                                     seed=None if self.seed is None else self.seed + trial_id)
                 accounting.add(opt_result.trial_accounting)
-                dsr = opt_result.deflated_sharpe
-
-                # 2. Evaluate — holdout test set or in-sample best
-                if self._test is not None:
-                    strategy = strategy_cls(opt_result.best_params)
-                    signals = strategy(self._test)
-                    eval_result = Backtester(self.cfg).run(self._test, signals)
-                    is_holdout = True
-                else:
-                    eval_result = opt_result.best_result
-                    is_holdout = False
+                eval_result = opt_result.best_result     # in-sample evidence
                 best_params = opt_result.best_params
-                validation_report = {"method": "legacy_holdout" if is_holdout else "in_sample"}
+                trial_sharpes = opt_result.all_runs["sharpe"].to_numpy(float)
+                finite = trial_sharpes[np.isfinite(trial_sharpes)]
+                dsr = _dsr_of(eval_result, float(opt_result.best_metric),
+                              accounting.total_effective_trials,
+                              float(np.std(finite, ddof=1)) if len(finite) > 1
+                              else float("nan"), p)
+                validation_report = {"method": "in_sample"}
 
-            # 3. Robustness score (pass DSR when available)
-            rob_kwargs: dict = {}
-            if not math.isnan(dsr):
-                rob_kwargs["deflated_sharpe"] = dsr
-            regimes = getattr(eval_result, "regimes", None)
-            if regimes is not None:
-                rob_kwargs["regime_metrics"] = per_regime_metrics(
-                    eval_result.equity_curve, regimes,
-                )
-            rob = robustness_score(**rob_kwargs)
-
-            # 4. Approval decision
-            validate_kwargs: dict = {}
-            if not math.isnan(dsr):
-                validate_kwargs["deflated_sharpe"] = dsr
-            if self.research_mode:
-                validate_kwargs.update({
-                    "dataset_lineage_present": self.dataset_lineage_present,
-                    "trial_accounting_present": True,
-                    "oos_validation_present": True,
-                })
-            validator = StrategyValidator()
-            if self.research_mode:
-                evidence = StrategyValidator.from_walkforward(eval_result, **validate_kwargs)
-            else:
-                evidence = StrategyValidator.from_result(eval_result, **validate_kwargs)
-            decision = validator.validate(evidence)
-
-            return TrialResult(
+            return _TrialWork(
                 trial_id=trial_id,
                 indicator_names=candidate.indicator_names,
+                strategy_cls=strategy_cls,
                 best_params=best_params,
-                sharpe=float(eval_result.metrics.get("sharpe", 0.0)),
-                deflated_sharpe=float(dsr) if not math.isnan(dsr) else 0.0,
-                robustness=rob.total_score,
-                approval=decision,
-                equity_curve=eval_result.equity_curve,
-                metrics=dict(eval_result.metrics),
-                trial_accounting=accounting,
-                is_holdout=is_holdout,
+                eval_result=eval_result,
+                accounting=accounting,
+                dsr=dsr,
+                trial_sharpes=np.asarray(trial_sharpes, float),
                 validation_report=validation_report,
             ), None
         except Exception as e:
@@ -472,6 +584,70 @@ class ResearchPipeline:
                 traceback=tb,
             )
             return None, failure
+
+    def _finalize(self, w: _TrialWork, n_total: int, pooled_std: float) -> TrialResult:
+        """Robustness and approval of one candidate with the pipeline DSR."""
+        res = w.eval_result
+        p = self.cfg.periods_per_year
+        sharpe = float(res.metrics.get("sharpe", 0.0))
+        pdsr = _dsr_of(res, sharpe, n_total, pooled_std, p)
+
+        is_wf = self.research_mode
+        rm = (res.regime_breakdown if is_wf     # A-28: WF regimes are lazy
+              else per_regime_metrics(res.equity_curve, res.regimes,
+                                      periods=res.periods_per_year)
+              if res.regimes is not None else None)
+        oos_ratio = res.is_oos_ratio if is_wf else float("nan")
+        rob = robustness_score(
+            deflated_sharpe=pdsr, oos_ratio=oos_ratio, regime_metrics=rm or None,
+            commission_bps=getattr(res, "effective_cost_bps", None),
+        )
+
+        validate_kwargs: dict = {}
+        if not math.isnan(pdsr):
+            validate_kwargs["deflated_sharpe"] = pdsr
+        if self.research_mode:
+            validate_kwargs.update({
+                "dataset_lineage_present": self.dataset_lineage_present,
+                "trial_accounting_present": True,
+                "oos_validation_present": True,
+            })
+        if is_wf:
+            evidence = StrategyValidator.from_walkforward(res, **validate_kwargs)
+        else:
+            evidence = StrategyValidator.from_result(res, **validate_kwargs)
+        evidence.robustness_total = rob.total_score
+        decision = StrategyValidator().validate(evidence)
+
+        return TrialResult(
+            trial_id=w.trial_id,
+            indicator_names=w.indicator_names,
+            best_params=w.best_params,
+            sharpe=sharpe,
+            deflated_sharpe=None if math.isnan(w.dsr) else float(w.dsr),
+            robustness=rob.total_score,
+            approval=decision,
+            equity_curve=res.equity_curve,
+            metrics=dict(res.metrics),
+            trial_accounting=w.accounting,
+            is_holdout=is_wf,
+            validation_report=w.validation_report,
+            pipeline_deflated_sharpe=None if math.isnan(pdsr) else float(pdsr),
+        )
+
+    def _evaluate_holdout(self, w: _TrialWork) -> dict | None:
+        """The selected strategy on the locked holdout, exactly (RH-1): its
+        config params reach the holdout config, and its signals are computed
+        on all data up to the holdout end, then sliced (C-01)."""
+        if self._test is None:
+            return None
+        best = w.best_params
+        strategy = w.strategy_cls(
+            {k: v for k, v in best.items() if k not in _CONFIG_PARAMS})
+        signals = strategy(self.df).iloc[len(self._train):]
+        test_cfg = dataclasses.replace(
+            self.cfg, **{k: v for k, v in best.items() if k in _CONFIG_PARAMS})
+        return dict(Backtester(test_cfg).run(self._test, signals).metrics)
 
     # ------------------------------------------------------------------ #
     #  selection                                                          #
@@ -495,10 +671,14 @@ class ResearchPipeline:
         return selected
 
     def _rank_score(self, trial: TrialResult) -> float:
-        """Composite score: weighted robustness + DSR."""
+        """Composite score: weighted robustness + pipeline DSR (C-02).
+
+        An untested robustness or uncomputable DSR earns no credit (0),
+        explicitly (N-01)."""
         w_rob, w_dsr = self.rank_weights
-        rob_norm = trial.robustness / 100.0
-        dsr_norm = min(max(trial.deflated_sharpe, 0.0), 2.0) / 2.0
+        rob_norm = 0.0 if trial.robustness is None else trial.robustness / 100.0
+        d = trial.pipeline_deflated_sharpe
+        dsr_norm = 0.0 if d is None else min(max(d, 0.0), 1.0)   # A-27: a probability
         return w_rob * rob_norm + w_dsr * dsr_norm
 
     def _too_correlated(
@@ -538,7 +718,11 @@ def _serializable(obj: Any) -> Any:
     return obj
 
 
-def _grid_size(grid: dict[str, list]) -> int:
+def _grid_size(grid) -> int:
+    """Number of combinations in a discrete grid ({name: [values]} or an
+    explicit list of combinations)."""
+    if isinstance(grid, list):
+        return len(grid)
     total = 1
     for values in grid.values():
         total *= len(values)

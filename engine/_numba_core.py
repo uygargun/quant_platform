@@ -88,11 +88,15 @@ if HAS_NUMBA:
         # Cost model: cost = notional * cost_rate[bar_idx]
         # For non-linear models (SqrtImpact): cost_mode=1
         cost_mode: int,           # 0 = linear (rate array), 1 = sqrt impact
-        cost_rate: np.ndarray,    # per-bar rate for mode 0 (bps / 10_000)
+        cost_rate: np.ndarray,    # per-bar rate (mode 0), commission rate (mode 1)
         sqrt_sigma: float,        # sigma for mode 1
         sqrt_fixed_adv: float,    # fixed ADV for mode 1 (-1.0 = use price*vol)
         # Volume limit
         vol_limit: float,         # -1.0 = disabled
+        # B-05: fillable[i] = a fill at open i+1 is allowed (fill bar has
+        # volume and a reference volume exists); `volumes` holds the
+        # reference volumes (last positive volume at or before bar i).
+        fillable: np.ndarray,
         # Risk manager
         risk_enabled: bool,
         vol_scalars: np.ndarray,
@@ -100,8 +104,17 @@ if HAS_NUMBA:
         max_position_weight: float,
         dd_points_dd: np.ndarray,
         dd_points_scale: np.ndarray,
+        rebalance_band: float,    # B-02: hold if |w_cur - w_target| <= band
+        dt_years: np.ndarray,     # B-04: years from open i to open i+1 (last = 0)
+        debit_rate: float,
+        credit_rate: float,
+        short_borrow_rate: float,
+        max_gross: float,         # B-04: |target weight| limit, -1.0 = none
         # ----- output arrays (pre-allocated by caller) -----
         equity_out: np.ndarray,   # length n
+        notional_out: np.ndarray,  # length 2: total traded notional, total costs
+        pos_out: np.ndarray,       # length 5: side, shares, avg, accum (A-14), entry bar
+        fin_out: np.ndarray,       # length 1: financing paid (B-04)
         # Trade record arrays — max n-1 trades
         t_entry_bar: np.ndarray,  # int64
         t_exit_bar: np.ndarray,   # int64
@@ -128,6 +141,7 @@ if HAS_NUMBA:
         pos_accum = 0.0     # accumulated costs
         pos_entry_bar = 0   # bar index of entry
         pos_holdings = 0.0  # signed share count
+        capped = 0.0        # N-08: sign of the last fill if the volume limit cut it
 
         for i in range(n):
             # 1. Mark to market
@@ -140,6 +154,19 @@ if HAS_NUMBA:
             if i >= n - 1:
                 continue
 
+            # 2a. Financing (B-04) on the balance held from open i to open i+1,
+            #     booked before the fill at open i+1; shorts marked at close i.
+            dt = dt_years[i]
+            if dt > 0.0:
+                if cash < 0.0:
+                    fin = -cash * debit_rate * dt
+                else:
+                    fin = -cash * credit_rate * dt
+                if pos_holdings < 0.0:
+                    fin += -pos_holdings * closes[i] * short_borrow_rate * dt
+                cash -= fin
+                fin_out[0] += fin
+
             target_weight = signals[i]
 
             # 3. Risk adjustment
@@ -149,19 +176,40 @@ if HAS_NUMBA:
                     vol_scalars, has_vol_target, max_position_weight,
                     dd_points_dd, dd_points_scale,
                 )
+            if max_gross > 0.0:
+                if target_weight > max_gross:
+                    target_weight = max_gross
+                elif target_weight < -max_gross:
+                    target_weight = -max_gross
 
             fill_price = opens[i + 1]
             if fill_price <= 0.0:
                 # Raise equivalent — we return -1 to signal error
                 return -(i + 1)
+            # B-05: no fill on a zero-volume bar; latest target fills later.
+            if not fillable[i]:
+                continue
 
             target_shares = (equity * target_weight) / fill_price
             delta_shares = target_shares - pos_holdings
 
             if abs(delta_shares) < _EPS:
+                capped = 0.0
+                continue
+
+            # 3b. Rebalance band (B-02): same-side position within the band,
+            #     unless completing a fill the volume limit cut (N-08)
+            completing = capped != 0.0 and np.sign(delta_shares) == capped
+            cur_side = _side_nb(pos_holdings)
+            if (not completing and rebalance_band > 0.0 and equity > 0.0 and cur_side != 0
+                    and cur_side == _side_nb(target_shares)
+                    and abs(pos_holdings * fill_price / equity - target_weight)
+                    <= rebalance_band):
+                capped = 0.0
                 continue
 
             # 4. Liquidity constraint (use bar-i volume to avoid look-ahead)
+            capped = 0.0
             if vol_limit > 0.0:
                 max_fill = volumes[i] * vol_limit
                 if abs(delta_shares) > max_fill:
@@ -170,9 +218,11 @@ if HAS_NUMBA:
                     else:
                         delta_shares = -max_fill
                     target_shares = pos_holdings + delta_shares
+                    capped = 1.0 if delta_shares > 0.0 else -1.0
 
             # 5. Cost computation (use bar-i volume to avoid look-ahead)
             notional = abs(delta_shares * fill_price)
+            notional_out[0] += notional
             if cost_mode == 0:
                 cost = notional * cost_rate[i]
             else:
@@ -181,10 +231,10 @@ if HAS_NUMBA:
                     adv = sqrt_fixed_adv
                 else:
                     adv = fill_price * volumes[i]
-                if adv <= 0.0:
-                    cost = 0.0
-                else:
-                    cost = sqrt_sigma * np.sqrt(notional / adv) * notional
+                cost = notional * cost_rate[i]   # commission (A-24)
+                if adv > 0.0:
+                    cost += sqrt_sigma * np.sqrt(notional / adv) * notional
+            notional_out[1] += cost
 
             # 6. Apply fill (inline _apply_fill)
             old_side = _side_nb(pos_holdings)
@@ -266,4 +316,9 @@ if HAS_NUMBA:
             pos_holdings = target_shares
             cash -= delta_shares * fill_price + cost
 
+        pos_out[0] = pos_side
+        pos_out[1] = pos_shares
+        pos_out[2] = pos_avg
+        pos_out[3] = pos_accum
+        pos_out[4] = pos_entry_bar
         return trade_count
